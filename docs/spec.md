@@ -32,7 +32,7 @@
 5. App 顯示處理後的預覽。使用者可把單張 JPEG 存進相簿，或下載 PDF。
 6. 手寫殘留、圖上筆跡未移除，或少量印刷筆畫變化，仍顯示預覽並允許下載。
 
-處理通常需要數秒到數十秒。上傳後立即返回工作編號，客戶端輪詢狀態，完成後再取預覽與 PDF。
+處理通常需要數秒到數十秒。上傳後立即返回工作編號，工作進 SQS，由獨立 worker Lambda 一次只跑一份；客戶端輪詢狀態，完成後再取預覽。
 
 ## 4. 擦除服務
 
@@ -94,8 +94,8 @@ JSON API 一律為 `{ "code": int32, "reason": string, "data": object | null }`�
 | `POST` | `/scanexercise/auth/google` | 以 Google `id_token` 登入或自動註冊，回傳帳號、剩餘次數 `remaining` 與 3 日 JWT `token`。第一次註冊送 2 次 |
 | `GET` | `/scanexercise/me` | 回傳目前帳號與剩餘清除次數 |
 | `POST` | `/scanexercise/uploads` | JSON `{ "count": n }` 回傳 `{ "files": [{ "key", "url" }] }`。先看剩餘次數，不足回 `1401` 且不發上傳網址。`url` 為 S3 預簽 PUT（15 分鐘、`Content-Type: image/jpeg`），`key` 形如 `uploads/{userId}/{batch}/{i}.jpg` |
-| `POST` | `/scanexercise/jobs` | JSON `{ "keys": [...], "crop": 0\|1, "binarization": 0\|1 }`，`keys` 必須是該使用者剛取得的 upload key；伺服器從 S3 讀圖、前處理後建立工作。仍接受 `multipart/form-data`（本機／測試）。回傳工作編號與扣次後的 `remaining`。按頁預扣，次數不足回 `1401`。TextIn 每次同時最多 2 張。某一張失敗就不再送後面的張；同一批裡已經成功的頁保留。只退沒成功的頁。整份工作結束後再等 1 秒 |
-| `GET` | `/scanexercise/jobs/{id}` | 回傳狀態：`pending`、`running`、`succeeded`、`failed`，以及目前 `remaining`。`running` 超過 TextIn 逾時加 60 秒沒有心跳、或 `pending` 超過 13 分鐘，標成 `failed`（`model timed out`）並退次，避免 worker OOM 後前端無限輪詢 |
+| `POST` | `/scanexercise/jobs` | JSON `{ "keys": [...], "crop": 0\|1, "binarization": 0\|1 }`，`keys` 必須是該使用者剛取得的 upload key；伺服器從 S3 讀圖、前處理後建立工作。仍接受 `multipart/form-data`（本機／測試）。回傳工作編號與扣次後的 `remaining`。按頁預扣，次數不足回 `1401`。工作丟進 FIFO SQS `scanexercise-jobs.fifo`（同一 `MessageGroupId`），由 `scanexercise-worker` 一次處理一份。TextIn 每次同時最多 2 張。某一張失敗就不再送後面的張；同一批裡已經成功的頁保留。只退沒成功的頁。整份工作結束後再等 1 秒 |
+| `GET` | `/scanexercise/jobs/{id}` | 回傳狀態：`pending`、`running`、`succeeded`、`failed`，以及目前 `remaining`。`running` 超過 TextIn 逾時加 60 秒沒有心跳、或 `pending` 超過保留時間（預設 24 小時），標成 `failed`（`model timed out`）並退次。排隊等 worker 時維持 `pending` |
 | `GET` | `/scanexercise/jobs/{id}/preview` | 成功的頁回傳結果圖。工作失敗時仍可讀已完成的頁 |
 
 `/scanexercise/me`、`/scanexercise/uploads` 與 `/scanexercise/jobs` 需 `Authorization: Bearer <token>`。狀態為 `failed` 時回傳可顯示的錯誤，例如模型拒絕、逾時或輸出中沒有圖像。不把「仍有手寫殘留」標成失敗。`GET /jobs/{id}` 成功取得失敗工作時，外層 `code` 仍是 200，失敗寫在 `data.status` / `data.error`。清除按頁計費，餘額存在 DynamoDB `Users` 的 `USER#<id>` / `BALANCE`。

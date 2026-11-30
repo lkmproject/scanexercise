@@ -15,6 +15,7 @@ type Settings struct {
 	MaxLongEdge          int
 	TextInTimeoutSeconds int
 	TextInJobGapSeconds  int
+	JobsQueueURL         string
 	MaxUploadBytes       int
 	GoogleWebClientID    string
 	AWSRegion            string
@@ -32,6 +33,7 @@ func Load() Settings {
 		MaxLongEdge:          getenvInt("MAX_LONG_EDGE", 2560),
 		TextInTimeoutSeconds: getenvInt("TEXTIN_TIMEOUT_SECONDS", 180),
 		TextInJobGapSeconds:  getenvInt("TEXTIN_JOB_GAP_SECONDS", 1),
+		JobsQueueURL:         getenv("JOBS_QUEUE_URL", ""),
 		MaxUploadBytes:       20 * 1024 * 1024,
 		GoogleWebClientID: getenv(
 			"GOOGLE_WEB_CLIENT_ID",

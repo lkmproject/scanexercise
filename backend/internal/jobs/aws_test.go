@@ -15,3 +15,15 @@ func TestS3Key(t *testing.T) {
 		t.Fatalf("got %s", got)
 	}
 }
+
+func TestJobsQueueURL(t *testing.T) {
+	if JobsQueue != "scanexercise-jobs.fifo" {
+		t.Fatalf("queue %s", JobsQueue)
+	}
+	if JobsQueueGroup != "textin" {
+		t.Fatalf("group %s", JobsQueueGroup)
+	}
+	if JobsQueueURL != "https://sqs.ap-southeast-1.amazonaws.com/555241810534/scanexercise-jobs.fifo" {
+		t.Fatalf("url %s", JobsQueueURL)
+	}
+}

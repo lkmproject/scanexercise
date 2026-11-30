@@ -261,6 +261,33 @@ func TestPauseAfterTextInZeroIsSkipped(t *testing.T) {
 	}
 }
 
+func TestGetKeepsQueuedPending(t *testing.T) {
+	store := NewStore(config.Settings{
+		DataDir:              t.TempDir(),
+		MaxPages:             10,
+		MaxLongEdge:          100,
+		MaxUploadBytes:       20 << 20,
+		RetentionHours:       24,
+		TextInTimeoutSeconds: 180,
+	}, stubEditor{})
+	job, err := store.Create([][]byte{jpegColor(color.White, 8, 8)}, 0, 0, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.Status = "pending"
+	job.UpdatedAt = time.Now().UTC().Add(-20 * time.Minute).Format(time.RFC3339Nano)
+	if err := store.write(job); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Get(job.ID)
+	if err != nil || got == nil {
+		t.Fatalf("Get: %v %#v", err, got)
+	}
+	if got.Status != "pending" {
+		t.Fatalf("status %s", got.Status)
+	}
+}
+
 func assertCode(t *testing.T, err error, code apicode.Code) {
 	t.Helper()
 	var jobErr *Error

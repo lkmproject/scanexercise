@@ -18,10 +18,13 @@ import (
 )
 
 const (
-	JobsProject = "scanexercise"
-	JobsTable   = "Jobs"
-	JobsBucket  = "scanexercise"
-	JobsType    = "handwritten_erase"
+	JobsProject  = "scanexercise"
+	JobsTable    = "Jobs"
+	JobsBucket   = "scanexercise"
+	JobsType     = "handwritten_erase"
+	JobsQueue      = "scanexercise-jobs.fifo"
+	JobsQueueURL   = "https://sqs.ap-southeast-1.amazonaws.com/555241810534/scanexercise-jobs.fifo"
+	JobsQueueGroup = "textin"
 )
 
 type awsStore struct {

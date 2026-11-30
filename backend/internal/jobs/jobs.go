@@ -596,7 +596,10 @@ func (s *Store) reclaimStale(job *Job) {
 	if err != nil {
 		return
 	}
-	limit := 13 * time.Minute
+	limit := 12 * time.Hour
+	if hours := s.settings.RetentionHours; hours > 0 {
+		limit = time.Duration(hours) * time.Hour
+	}
 	if job.Status == "running" {
 		limit = time.Duration(s.settings.TextInTimeoutSeconds+60) * time.Second
 		if limit < 4*time.Minute {

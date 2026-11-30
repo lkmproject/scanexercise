@@ -35,7 +35,14 @@ func New() *App {
 	if awsOK {
 		store = jobs.NewAWSStore(settings, ed, awsCfg)
 		log.Printf("jobs aws table=%s bucket=%s project=%s", jobs.JobsTable, jobs.JobsBucket, jobs.JobsProject)
-		if name := os.Getenv("AWS_LAMBDA_FUNCTION_NAME"); name != "" {
+		queueURL := settings.JobsQueueURL
+		if queueURL == "" && os.Getenv("AWS_LAMBDA_FUNCTION_NAME") != "" {
+			queueURL = jobs.JobsQueueURL
+		}
+		if queueURL != "" {
+			store.SetAsyncStart(jobs.NewSQSStarter(queueURL, awsCfg))
+			log.Printf("jobs async sqs=%s", queueURL)
+		} else if name := os.Getenv("AWS_LAMBDA_FUNCTION_NAME"); name != "" {
 			store.SetAsyncStart(jobs.NewLambdaStarter(name, awsCfg))
 			log.Printf("jobs async lambda=%s", name)
 		}

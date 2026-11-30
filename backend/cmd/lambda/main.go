@@ -11,6 +11,7 @@ import (
 	ginadapter "github.com/awslabs/aws-lambda-go-api-proxy/gin"
 
 	"scanexercise/internal/app"
+	"scanexercise/internal/jobs"
 )
 
 var (
@@ -28,6 +29,19 @@ func init() {
 }
 
 func handler(ctx context.Context, event json.RawMessage) (any, error) {
+	var sqs events.SQSEvent
+	if err := json.Unmarshal(event, &sqs); err == nil && len(sqs.Records) > 0 && sqs.Records[0].EventSource == "aws:sqs" {
+		for _, rec := range sqs.Records {
+			jobID := jobs.JobIDFromQueueBody(rec.Body)
+			if jobID == "" {
+				log.Printf("sqs skip msg=%s", rec.MessageId)
+				continue
+			}
+			log.Printf("sqs run job=%s msg=%s", jobID, rec.MessageId)
+			instance.Store.RunContext(ctx, jobID)
+		}
+		return nil, nil
+	}
 	var probe struct {
 		JobID          string          `json:"job_id"`
 		RequestContext json.RawMessage `json:"requestContext"`
