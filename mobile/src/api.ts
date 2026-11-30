@@ -8,8 +8,26 @@ export class UnauthorizedError extends Error {
   }
 }
 
+export class ApiError extends Error {
+  readonly code: number;
+
+  constructor(code: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.code = code;
+  }
+}
+
 export function isUnauthorized(error: unknown): boolean {
   return error instanceof UnauthorizedError || (error instanceof Error && error.name === 'UnauthorizedError');
+}
+
+export function isApiError(error: unknown, code?: number): error is ApiError {
+  if (!(error instanceof ApiError) && !(error instanceof Error && error.name === 'ApiError')) {
+    return false;
+  }
+  const apiError = error as ApiError;
+  return code == null || apiError.code === code;
 }
 
 export const ApiCode = {
@@ -155,7 +173,7 @@ export function failFromEnvelope(payload: { code?: number; reason?: string; mess
     throwUnauthorized();
   }
   const detail = payload.reason || payload.message || JSON.stringify(payload);
-  throw new Error(`${step}: ${detail}`);
+  throw new ApiError(payload.code ?? 0, `${step}: ${detail}`);
 }
 
 async function readJson<T>(response: Response, step = 'api'): Promise<T> {

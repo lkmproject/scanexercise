@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   FlatList,
   Image,
   Modal,
@@ -13,7 +14,6 @@ import {
   View,
   useWindowDimensions,
   type GestureResponderEvent,
-  type ViewToken,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { cacheDirectory, downloadAsync, readAsStringAsync } from 'expo-file-system/legacy';
@@ -21,31 +21,29 @@ import * as ImagePicker from 'expo-image-picker';
 import { Asset, requestPermissionsAsync } from 'expo-media-library';
 import * as Sharing from 'expo-sharing';
 
-import { createJob, failFromEnvelope, getJob, getMe, isUnauthorized, type Job } from './src/api';
+import { ApiCode, createJob, failFromEnvelope, getJob, getMe, isApiError, isUnauthorized, type Job } from './src/api';
 import AuthModal from './src/AuthModal';
 import { API_BASE_URL, MAX_PAGES } from './src/config';
 import { uriBytes } from './src/fileBytes';
+import { copy, loadLocale, localeFromDevice, localizeApiMessage, LOCALES, saveLocale, type Copy, type Locale } from './src/i18n';
+import {
+  isOpenStatus,
+  loadJobHistory,
+  patchJob,
+  prependJob,
+  saveJobHistory,
+  type HistoryJob,
+} from './src/jobHistory';
 import { writeExamPdf } from './src/pdf';
 import { fitForUpload } from './src/prepareImage';
 import { authHeaders, clearAccessToken, loadSession, notifyUnauthorized, saveCurrentSession, subscribeUnauthorized } from './src/session';
-import { copy, loadLocale, localeFromDevice, localizeApiMessage, LOCALES, saveLocale, type Locale } from './src/i18n';
 
-type Phase = 'editing' | 'processing' | 'done';
 type Tab = 'home' | 'me';
 type AuthProvider = 'google' | 'apple';
 type Sheet = {
   id: string;
   original: string;
-  processed: string | null;
   bytes: number;
-};
-
-type DragState = {
-  id: string;
-  from: number;
-  x: number;
-  y: number;
-  uri: string;
 };
 
 const FAKE_ACCOUNT = {
@@ -80,16 +78,6 @@ function RefreshMark() {
   );
 }
 
-function moveItem<T>(list: T[], from: number, to: number): T[] {
-  if (from === to || from < 0 || to < 0 || from >= list.length || to >= list.length) {
-    return list;
-  }
-  const next = list.slice();
-  const [item] = next.splice(from, 1);
-  next.splice(to, 0, item);
-  return next;
-}
-
 function FlagSwitch({
   label,
   value,
@@ -97,7 +85,6 @@ function FlagSwitch({
   onToggle,
   onHelp,
   helpLabel,
-  hintDark,
   rowStyle,
   labelStyle,
 }: {
@@ -107,7 +94,6 @@ function FlagSwitch({
   onToggle: () => void;
   onHelp?: () => void;
   helpLabel?: string;
-  hintDark?: boolean;
   rowStyle: object;
   labelStyle: object;
 }) {
@@ -121,8 +107,8 @@ function FlagSwitch({
             accessibilityRole="button"
             accessibilityLabel={helpLabel ?? label}
           >
-            <View style={[styles.helpDot, hintDark ? styles.helpDotDark : null]}>
-              <Text style={[styles.helpMark, hintDark ? styles.helpMarkDark : null]}>?</Text>
+            <View style={styles.helpDot}>
+              <Text style={styles.helpMark}>?</Text>
             </View>
           </Pressable>
         ) : null}
@@ -147,24 +133,27 @@ function FlagSwitch({
 
 export default function App() {
   const [sheets, setSheets] = useState<Sheet[]>([]);
-  const [phase, setPhase] = useState<Phase>('editing');
-  const [job, setJob] = useState<Job | null>(null);
+  const [history, setHistory] = useState<HistoryJob[]>([]);
+  const [openJobId, setOpenJobId] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sharing, setSharing] = useState(false);
   const [savingPage, setSavingPage] = useState<number | null>(null);
   const [imageNotice, setImageNotice] = useState<string | null>(null);
   const [imageNoticeOk, setImageNoticeOk] = useState(false);
   const [photoSaved, setPhotoSaved] = useState<string | null>(null);
-  const [savedPhotoIds, setSavedPhotoIds] = useState<string[]>([]);
-  const [selectedPage, setSelectedPage] = useState<{ uri: string; index: number } | null>(null);
+  const [selectedPage, setSelectedPage] = useState<number | null>(null);
   const [tab, setTab] = useState<Tab>('home');
+  const tabIndicatorX = useRef(new Animated.Value(36)).current;
+  const tabIndicatorStretch = useRef(new Animated.Value(1)).current;
+  const homeBump = useRef(new Animated.Value(1)).current;
+  const meBump = useRef(new Animated.Value(1)).current;
+  const tabSlots = useRef({ home: 36, me: 220 });
   const [crop, setCrop] = useState(true);
   const [binarization, setBinarization] = useState(true);
   const [optionHelp, setOptionHelp] = useState<{ title: string; copy: string } | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
-  const [resetOpen, setResetOpen] = useState(false);
   const [locale, setLocale] = useState<Locale>(localeFromDevice);
-  const [drag, setDrag] = useState<DragState | null>(null);
   const [signedIn, setSignedIn] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [account, setAccount] = useState(FAKE_ACCOUNT);
@@ -173,18 +162,20 @@ export default function App() {
   const t = copy[locale];
   const tRef = useRef(t);
   tRef.current = t;
-  const dragRef = useRef(drag);
-  dragRef.current = drag;
   const sheetsRef = useRef(sheets);
   sheetsRef.current = sheets;
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  const previewBusy = useRef(new Set<string>());
   const preparingIds = useRef(new Set<string>());
   const fittedUri = useRef(new Map<string, { uri: string; bytes: number }>());
-  const gridRef = useRef(null as View | null);
-  const gridFrame = useRef({ x: 0, y: 0, width: 0, height: 0 });
-  const { width: windowWidth } = useWindowDimensions();
 
   useEffect(() => {
     void loadLocale().then(setLocale);
+    void loadJobHistory().then((jobs) => {
+      historyRef.current = jobs;
+      setHistory(jobs);
+    });
   }, []);
 
   useEffect(() => {
@@ -226,108 +217,67 @@ export default function App() {
   }, [signedIn, tab]);
 
   useEffect(() => {
-    if (phase !== 'processing' || job == null) {
+    const x = tab === 'home' ? tabSlots.current.home : tabSlots.current.me;
+    const bump = tab === 'home' ? homeBump : meBump;
+    Animated.parallel([
+      Animated.spring(tabIndicatorX, {
+        toValue: x,
+        friction: 7,
+        tension: 86,
+        useNativeDriver: true,
+      }),
+      Animated.sequence([
+        Animated.timing(tabIndicatorStretch, { toValue: 1.55, duration: 90, useNativeDriver: true }),
+        Animated.spring(tabIndicatorStretch, {
+          toValue: 1,
+          friction: 6,
+          tension: 90,
+          useNativeDriver: true,
+        }),
+      ]),
+    ]).start();
+    bump.setValue(0.88);
+    Animated.spring(bump, { toValue: 1, friction: 5, tension: 160, useNativeDriver: true }).start();
+  }, [homeBump, meBump, tab, tabIndicatorStretch, tabIndicatorX]);
+
+  function placeTab(which: Tab, x: number, width: number) {
+    const barWidth = 22;
+    tabSlots.current[which] = x + (width - barWidth) / 2;
+    if (which === tab) {
+      tabIndicatorX.setValue(tabSlots.current[which]);
+    }
+  }
+
+  const needsPoll = signedIn && history.some((item) => shouldPollJob(item));
+
+  useEffect(() => {
+    if (!needsPoll) {
       return;
     }
     let cancelled = false;
-    let settled = false;
-    let failures = 0;
-    const startedAt = Date.now();
-
     const tick = () => {
-      if (Date.now() - startedAt > 10 * 60 * 1000) {
-        if (!settled) {
-          settled = true;
-          setError(tRef.current.clearingTimeout);
-          setPhase('editing');
+      void (async () => {
+        const targets = historyRef.current.filter((item) => shouldPollJob(item));
+        for (const item of targets) {
+          if (cancelled || previewBusy.current.has(item.id)) {
+            continue;
+          }
+          previewBusy.current.add(item.id);
+          try {
+            await refreshHistoryJob(item.id, cancelled);
+          } finally {
+            previewBusy.current.delete(item.id);
+          }
         }
-        return;
-      }
-      void getJob(job.id)
-        .then(async (next) => {
-          if (cancelled || settled) {
-            return;
-          }
-          failures = 0;
-          applyRemaining(next.remaining);
-          const partial = next.status === 'failed' && (next.previews?.length ?? 0) > 0;
-          if (next.status === 'succeeded' || partial) {
-            settled = true;
-            try {
-              const uris = await loadPreviews(next);
-              if (!cancelled) {
-                setSheets((current) => {
-                  const nextSheets = current.map((sheet) => ({ ...sheet }));
-                  const pending: number[] = [];
-                  nextSheets.forEach((sheet, index) => {
-                    if (sheet.processed == null) {
-                      pending.push(index);
-                    }
-                  });
-                  const paths = next.previews ?? [];
-                  for (let n = 0; n < uris.length && n < paths.length; n += 1) {
-                    const page = previewPage(paths[n]);
-                    const sheetIndex = page == null ? null : pending[page];
-                    if (sheetIndex == null) {
-                      continue;
-                    }
-                    nextSheets[sheetIndex] = { ...nextSheets[sheetIndex], processed: uris[n] };
-                  }
-                  return nextSheets;
-                });
-                if (partial) {
-                  const raw = next.error ?? 'model call failed';
-                  setError(localizeApiMessage(tRef.current, raw));
-                  setPhase('editing');
-                } else {
-                  setPhase('done');
-                }
-              }
-            } catch (error) {
-              if (cancelled) {
-                return;
-              }
-              if (isUnauthorized(error)) {
-                openLogin();
-                return;
-              }
-              setError(tRef.current.previewFailed);
-              setPhase('editing');
-            }
-            return;
-          }
-          if (next.status === 'failed') {
-            settled = true;
-            const raw = next.error ?? 'model call failed';
-            setError(localizeApiMessage(tRef.current, raw));
-            setPhase('editing');
-          }
-        })
-        .catch((error) => {
-          if (cancelled || settled) {
-            return;
-          }
-          if (isUnauthorized(error)) {
-            settled = true;
-            openLogin();
-            return;
-          }
-          failures += 1;
-          if (failures >= 3) {
-            settled = true;
-            setError(tRef.current.serverFailed);
-            setPhase('editing');
-          }
-        });
+      })();
     };
-
     tick();
     const timer = setInterval(tick, 2000);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [phase, job?.id]);
+  }, [needsPoll]);
 
   function addPages(uris: string[]) {
     setError(null);
@@ -341,7 +291,6 @@ export default function App() {
       const sheet = {
         id: nextSheetId(),
         original: uri,
-        processed: null,
         bytes: 0,
       };
       preparingIds.current.add(sheet.id);
@@ -382,10 +331,6 @@ export default function App() {
     while (preparingIds.current.size > 0) {
       await new Promise((resolve) => setTimeout(resolve, 40));
     }
-  }
-
-  function pageUri(sheet: Sheet): string {
-    return sheet.processed ?? fittedUri.current.get(sheet.id)?.uri ?? sheet.original;
   }
 
   function changeLocale(next: Locale) {
@@ -443,28 +388,33 @@ export default function App() {
   }
 
   async function submit() {
-    const selected = sheetsRef.current.filter((sheet) => sheet.processed == null);
-    if (selected.length === 0) {
-      setError(sheetsRef.current.length === 0 ? t.noPages : t.noNewPages);
+    if (sheetsRef.current.length === 0) {
+      setError(t.noPages);
       return;
     }
     setError(null);
-    setJob(null);
-    setPhase('processing');
+    setSubmitting(true);
     try {
       await waitUntilFitted();
-      const pending = sheetsRef.current
-        .filter((sheet) => sheet.processed == null)
-        .map((sheet) => fittedUri.current.get(sheet.id)?.uri ?? sheet.original);
+      const pending = sheetsRef.current.map(
+        (sheet) => fittedUri.current.get(sheet.id)?.uri ?? sheet.original,
+      );
       const created = await createJob(pending, crop, binarization);
       applyRemaining(created.remaining);
-      setJob({
-        id: created.id,
-        status: created.status,
-        page_count: pending.length,
-        error: null,
-        remaining: created.remaining,
-      });
+      rememberHistory(
+        prependJob(historyRef.current, {
+          id: created.id,
+          pageCount: pending.length,
+          createdAt: new Date().toISOString(),
+          status: created.status,
+          error: null,
+          previewUris: [],
+          savedPages: [],
+        }),
+      );
+      resetCapture();
+      setOpenJobId(created.id);
+      setTab('me');
     } catch (caught) {
       if (isUnauthorized(caught)) {
         openLogin();
@@ -472,7 +422,8 @@ export default function App() {
       }
       const message = caught instanceof Error ? localizeApiMessage(t, caught.message) : t.serverFailed;
       setError(message);
-      setPhase('editing');
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -482,12 +433,74 @@ export default function App() {
     setAccount(FAKE_ACCOUNT);
     setTab('home');
     setAuthOpen(true);
-    setPhase((current) => (current === 'processing' ? 'editing' : current));
   }
 
   function closeAuth() {
     pendingAuth.current = null;
     setAuthOpen(false);
+  }
+
+  function rememberHistory(next: HistoryJob[]) {
+    historyRef.current = next;
+    setHistory(next);
+    void saveJobHistory(next);
+  }
+
+  async function refreshHistoryJob(jobId: string, cancelled = false) {
+    try {
+      const next = await getJob(jobId);
+      if (cancelled) {
+        return;
+      }
+      applyRemaining(next.remaining);
+      const partial = next.status === 'failed' && (next.previews?.length ?? 0) > 0;
+      rememberHistory(
+        patchJob(historyRef.current, jobId, {
+          status: next.status,
+          error: next.error,
+          pageCount: next.page_count,
+        }),
+      );
+      if ((next.status === 'succeeded' || partial) && (next.previews?.length ?? 0) > 0) {
+        const current = historyRef.current.find((item) => item.id === jobId);
+        if (current != null && current.previewUris.length > 0) {
+          return;
+        }
+        try {
+          const uris = await loadPreviews(next);
+          if (cancelled) {
+            return;
+          }
+          rememberHistory(patchJob(historyRef.current, jobId, { previewUris: uris, error: next.error }));
+        } catch (caught) {
+          if (cancelled) {
+            return;
+          }
+          if (isUnauthorized(caught)) {
+            openLogin();
+            return;
+          }
+          rememberHistory(
+            patchJob(historyRef.current, jobId, {
+              error: tRef.current.previewFailed,
+            }),
+          );
+        }
+      }
+    } catch (caught) {
+      if (cancelled) {
+        return;
+      }
+      if (isUnauthorized(caught)) {
+        openLogin();
+        return;
+      }
+      if (isApiError(caught, ApiCode.JobNotFound)) {
+        rememberHistory(
+          patchJob(historyRef.current, jobId, { status: 'expired', error: null, previewUris: [] }),
+        );
+      }
+    }
   }
 
   function applyRemaining(remaining?: number) {
@@ -575,12 +588,11 @@ export default function App() {
     setAuthOpen(true);
   }
 
-  async function shareImage(uri: string, index: number, inViewer = false) {
+  async function shareImage(uri: string, index: number, inViewer = false, historyId?: string) {
     if (sharing || savingPage != null) {
       return;
     }
-    const sheetId = sheetsRef.current[index]?.id;
-    setSavingPage(index);
+      setSavingPage(index);
     setError(null);
     setImageNotice(null);
     setImageNoticeOk(false);
@@ -600,8 +612,11 @@ export default function App() {
         return;
       }
       await Asset.create(uri);
-      if (sheetId != null) {
-        setSavedPhotoIds((current) => (current.includes(sheetId) ? current : [...current, sheetId]));
+      if (historyId != null) {
+        const job = historyRef.current.find((item) => item.id === historyId);
+        if (job != null && !job.savedPages.includes(index)) {
+          rememberHistory(patchJob(historyRef.current, historyId, { savedPages: [...job.savedPages, index] }));
+        }
       }
       setPhotoSaved(t.savedToPhotos);
       if (inViewer) {
@@ -618,9 +633,7 @@ export default function App() {
     }
   }
 
-  async function sharePdf() {
-    await waitUntilFitted();
-    const uris = sheetsRef.current.map((sheet) => pageUri(sheet));
+  async function sharePdfFrom(uris: string[]) {
     if (uris.length === 0) {
       setError(t.noPages);
       return;
@@ -657,33 +670,16 @@ export default function App() {
     }
   }
 
-  function reset() {
+  function resetCapture() {
     preparingIds.current.clear();
     fittedUri.current.clear();
     sheetsRef.current = [];
     setSheets([]);
-    setJob(null);
     setError(null);
     setImageNotice(null);
     setImageNoticeOk(false);
     setPhotoSaved(null);
-    setSavedPhotoIds([]);
     setSelectedPage(null);
-    setPhase('editing');
-    setTab('home');
-  }
-
-  function confirmReset() {
-    setResetOpen(true);
-  }
-
-  function closeReset() {
-    setResetOpen(false);
-  }
-
-  function applyReset() {
-    setResetOpen(false);
-    reset();
   }
 
   function removeSheet(index: number) {
@@ -691,67 +687,18 @@ export default function App() {
     if (removed != null) {
       preparingIds.current.delete(removed.id);
       fittedUri.current.delete(removed.id);
-      setSavedPhotoIds((current) => current.filter((id) => id !== removed.id));
     }
     const next = sheets.filter((_, item) => item !== index);
     sheetsRef.current = next;
     setSheets(next);
-    if (next.length === 0) {
-      setPhase('editing');
-      setJob(null);
-    }
   }
 
-  function measureGrid() {
-    gridRef.current?.measureInWindow((x, y, width, height) => {
-      gridFrame.current = { x, y, width, height };
-    });
-  }
-
-  function indexAtPoint(pageX: number, pageY: number, count: number): number {
-    const frame = gridFrame.current;
-    if (frame.width <= 0 || count <= 0) {
-      return 0;
-    }
-    const cell = frame.width / 3;
-    const col = Math.min(2, Math.max(0, Math.floor((pageX - frame.x) / cell)));
-    const row = Math.max(0, Math.floor((pageY - frame.y) / cell));
-    return Math.min(count - 1, Math.max(0, row * 3 + col));
-  }
-
-  function onDragMove(event: GestureResponderEvent) {
-    const current = dragRef.current;
-    if (current == null) {
-      return;
-    }
-    const { pageX, pageY } = event.nativeEvent;
-    const to = indexAtPoint(pageX, pageY, sheetsRef.current.length);
-    if (to !== current.from) {
-      setSheets((list) => moveItem(list, current.from, to));
-    }
-    const next = { ...current, from: to, x: pageX, y: pageY };
-    dragRef.current = next;
-    setDrag(next);
-  }
-
-  function endDrag() {
-    if (dragRef.current == null) {
-      return;
-    }
-    dragRef.current = null;
-    setDrag(null);
-  }
-
-  const busy = phase === 'processing';
-  const processedCount = sheets.filter((sheet) => sheet.processed != null).length;
-  const pendingCount = sheets.length - processedCount;
   const totalBytes = sheets.reduce((sum, sheet) => sum + sheet.bytes, 0);
   const totalKb = Math.max(0, Math.round(totalBytes / 1024));
-  const shownPages = sheets.map((sheet) => sheet.processed ?? sheet.original);
-  const showBanner = tab === 'home' && phase !== 'processing' && processedCount === 0;
-  const showResult = tab === 'home' && processedCount > 0 && phase !== 'processing';
-  const showTiles = tab === 'home' && phase !== 'processing' && processedCount === 0;
-  const canReorder = showResult && sheets.length > 1;
+  const shownPages = sheets.map((sheet) => sheet.original);
+  const openJob = history.find((item) => item.id === openJobId) ?? null;
+  const showBanner = tab === 'home' && !submitting;
+  const showTiles = tab === 'home' && !submitting;
 
   function addFromAlbum() {
     if (Platform.OS === 'ios') {
@@ -762,34 +709,34 @@ export default function App() {
   }
 
   if (selectedPage != null) {
+    const historyPages = openJob?.previewUris ?? [];
+    const fromHistory = openJob != null && historyPages.length > 0 && tab === 'me';
+    const viewerPages = fromHistory ? historyPages : shownPages;
+    const viewerSaved = fromHistory
+      ? historyPages.map((_, index) => openJob.savedPages.includes(index))
+      : viewerPages.map(() => false);
     return (
       <ImageViewer
-        key={sheets.map((sheet) => sheet.id).join('|')}
-        pages={shownPages}
-        originals={sheets.map((sheet) => sheet.original)}
-        startIndex={selectedPage.index}
+        key={fromHistory ? openJob.id : sheets.map((sheet) => sheet.id).join('|')}
+        pages={viewerPages}
+        startIndex={selectedPage}
         backLabel={t.back}
         pageLabel={t.pageCount}
-        seeBefore={t.seeBefore}
-        seeAfter={t.seeAfter}
-        beforeLabel={t.before}
-        afterLabel={t.after}
         downloadLabel={savingPage != null ? t.preparingImage : t.downloadImage}
         saving={savingPage != null}
         notice={imageNotice}
         noticeOk={imageNoticeOk}
-        saved={sheets.map((sheet) => savedPhotoIds.includes(sheet.id))}
+        saved={viewerSaved}
         onPageChange={() => {
           setImageNotice(null);
           setImageNoticeOk(false);
         }}
         onDownload={(index) => {
-          const uri = shownPages[index];
-          const sheet = sheets[index];
-          if (uri == null || sheet?.processed == null) {
+          const uri = viewerPages[index];
+          if (uri == null) {
             return;
           }
-          void shareImage(uri, index, true);
+          void shareImage(uri, index, true, fromHistory ? openJob.id : undefined);
         }}
         onBack={() => {
           setImageNotice(null);
@@ -807,13 +754,13 @@ export default function App() {
       <View style={styles.blobPink} />
       <View style={styles.blobPeach} />
 
-      {error != null && tab === 'home' ? (
+      {error != null ? (
         <View style={styles.errorBanner}>
           <View style={styles.errorBannerCopy}>
             <Text style={styles.errorBannerText}>{error}</Text>
-            {job ? (
+            {openJobId ? (
               <Text selectable style={styles.errorBannerJob}>
-                {t.jobId(job.id)}
+                {t.jobId(openJobId)}
               </Text>
             ) : null}
           </View>
@@ -828,7 +775,7 @@ export default function App() {
         </View>
       ) : null}
 
-      {photoSaved != null && error == null && tab === 'home' ? (
+      {photoSaved != null && error == null ? (
         <View style={styles.savedBanner}>
           <Text style={styles.savedBannerText}>{photoSaved}</Text>
           <Pressable
@@ -845,8 +792,8 @@ export default function App() {
       <ScrollView
         contentContainerStyle={styles.bodyScroll}
         showsVerticalScrollIndicator={false}
-        stickyHeaderIndices={showTiles || showResult ? [1] : []}
-        scrollEnabled={drag == null}
+        stickyHeaderIndices={showTiles ? [1] : []}
+        scrollEnabled
       >
         <View style={styles.headerBlock}>
           <View style={styles.brandRow}>
@@ -901,84 +848,10 @@ export default function App() {
           ) : null}
         </View>
 
-        {showResult ? (
-          <View style={styles.tilesSticky}>
-            <View style={styles.resultCard}>
-              <Text style={styles.resultTitle}>{t.erased(processedCount)}</Text>
-              <Text style={styles.resultHint}>
-                {pendingCount > 0 ? t.pendingLeft(pendingCount) : t.erasedHint}
-              </Text>
-              {pendingCount > 0 ? (
-                <>
-                  <Pressable style={styles.resultPrimary} disabled={busy} onPress={() => requestAuth('erase')}>
-                    <Text style={styles.resultPrimaryLabel}>{t.eraseNew}</Text>
-                  </Pressable>
-                  <FlagSwitch
-                    label={t.crop}
-                    value={crop}
-                    disabled={busy}
-                    onToggle={() => setCrop((current) => !current)}
-                    onHelp={() => setOptionHelp({ title: t.cropHelpTitle, copy: t.cropHelp })}
-                    helpLabel={t.cropHelpTitle}
-                    hintDark
-                    rowStyle={styles.resultCropRow}
-                    labelStyle={styles.resultCropLabel}
-                  />
-                  <FlagSwitch
-                    label={t.binarization}
-                    value={binarization}
-                    disabled={busy}
-                    onToggle={() => setBinarization((current) => !current)}
-                    onHelp={() => setOptionHelp({ title: t.binarizationHelpTitle, copy: t.binarizationHelp })}
-                    helpLabel={t.binarizationHelpTitle}
-                    hintDark
-                    rowStyle={styles.resultCropRow}
-                    labelStyle={styles.resultCropLabel}
-                  />
-                </>
-              ) : (
-                <Pressable
-                  style={styles.resultPrimary}
-                  disabled={sharing || savingPage != null}
-                  onPress={() => void sharePdf()}
-                >
-                  <Text style={styles.resultPrimaryLabel}>{sharing ? t.preparingPdf : t.downloadPdf}</Text>
-                </Pressable>
-              )}
-            </View>
-            <View style={styles.resultRow}>
-              <Pressable style={styles.resultSecondary} onPress={addFromAlbum}>
-                <AddPagesIcon />
-                <Text style={styles.resultSecondaryLabel}>{t.addMore}</Text>
-              </Pressable>
-              {pendingCount > 0 ? (
-                <Pressable
-                  style={styles.resultSecondary}
-                  disabled={sharing || savingPage != null}
-                  onPress={() => void sharePdf()}
-                >
-                  <Text style={styles.resultSecondaryLabel}>{sharing ? t.preparingPdf : t.downloadPdf}</Text>
-                </Pressable>
-              ) : (
-                <Pressable style={styles.resultSecondary} onPress={confirmReset}>
-                  <AgainIcon />
-                  <Text style={styles.resultSecondaryLabel}>{t.again}</Text>
-                </Pressable>
-              )}
-            </View>
-            {pendingCount > 0 ? (
-              <Pressable style={styles.resultAgain} onPress={confirmReset}>
-                <AgainIcon color="#6E6E6E" />
-                <Text style={styles.resultAgainLabel}>{t.again}</Text>
-              </Pressable>
-            ) : null}
-          </View>
-        ) : null}
-
         {showTiles ? (
           <View style={styles.tilesSticky}>
             <View style={styles.tiles}>
-                <Pressable style={styles.tile} disabled={busy} onPress={addFromAlbum}>
+                <Pressable style={styles.tile} disabled={submitting} onPress={addFromAlbum}>
                   <View>
                     <Text style={styles.tileTitle}>{t.album}</Text>
                     <Text style={styles.tileCopy}>
@@ -990,15 +863,15 @@ export default function App() {
                     <View style={styles.plusV} />
                   </View>
                 </Pressable>
-                <View style={[styles.tile, pendingCount === 0 || busy ? styles.tileDisabled : null]}>
+                <View style={[styles.tile, sheets.length === 0 || submitting ? styles.tileDisabled : null]}>
                   <View style={styles.tileHead}>
-                    <Pressable disabled={busy} onPress={() => requestAuth('erase')} style={styles.tileHeadCopy}>
+                    <Pressable disabled={submitting} onPress={() => requestAuth('erase')} style={styles.tileHeadCopy}>
                       <Text style={styles.tileTitle}>{t.erase}</Text>
-                      <Text style={styles.tileCopy}>{processedCount > 0 ? t.eraseNew : t.keepPrint}</Text>
+                      <Text style={styles.tileCopy}>{t.keepPrint}</Text>
                     </Pressable>
                     <Pressable
                       style={[styles.iconBtn, styles.pillPurple, styles.tileHeadAction]}
-                      disabled={busy}
+                      disabled={submitting}
                       onPress={() => requestAuth('erase')}
                     >
                       <View style={styles.play} />
@@ -1007,7 +880,7 @@ export default function App() {
                   <FlagSwitch
                     label={t.crop}
                     value={crop}
-                    disabled={busy}
+                    disabled={submitting}
                     onToggle={() => setCrop((current) => !current)}
                     onHelp={() => setOptionHelp({ title: t.cropHelpTitle, copy: t.cropHelp })}
                     helpLabel={t.cropHelpTitle}
@@ -1017,7 +890,7 @@ export default function App() {
                   <FlagSwitch
                     label={t.binarization}
                     value={binarization}
-                    disabled={busy}
+                    disabled={submitting}
                     onToggle={() => setBinarization((current) => !current)}
                     onHelp={() => setOptionHelp({ title: t.binarizationHelpTitle, copy: t.binarizationHelp })}
                     helpLabel={t.binarizationHelpTitle}
@@ -1032,6 +905,24 @@ export default function App() {
         <View style={styles.mainBlock}>
           {tab === 'me' ? (
             <View style={styles.mePage}>
+              {openJob != null ? (
+                <HistoryDetail
+                  job={openJob}
+                  locale={locale}
+                  t={t}
+                  sharing={sharing}
+                  savingPage={savingPage}
+                  onBack={() => setOpenJobId(null)}
+                  onOpenPage={(index) => {
+                    setImageNotice(null);
+                    setSelectedPage(index);
+                  }}
+                  onSavePage={(index, uri) => void shareImage(uri, index, false, openJob.id)}
+                  onPdf={() => void sharePdfFrom(openJob.previewUris)}
+                  onRetry={() => void refreshHistoryJob(openJob.id)}
+                />
+              ) : (
+                <>
               <View style={styles.meProfile}>
                 <View style={styles.meAvatarWrap}>
                   <View style={styles.meAvatar}>
@@ -1065,6 +956,47 @@ export default function App() {
                   </View>
                 </View>
               </View>
+                <View style={styles.meTable}>
+                  <View style={styles.meRow}>
+                    <Text style={styles.meRowLabel}>{t.recentJobs}</Text>
+                  </View>
+                  {history.length === 0 ? (
+                    <>
+                      <View style={styles.meDivider} />
+                      <Text style={styles.historyEmpty}>{t.noRecentJobs}</Text>
+                    </>
+                  ) : (
+                    history.map((item) => (
+                      <View key={item.id}>
+                        <View style={styles.meDivider} />
+                        <Pressable
+                          style={({ pressed }) => [styles.historyRow, pressed ? styles.historyRowPressed : null]}
+                          onPress={() => {
+                            setOpenJobId(item.id);
+                            if (shouldPollJob(item) || (item.status === 'succeeded' && item.previewUris.length === 0)) {
+                              void refreshHistoryJob(item.id);
+                            }
+                          }}
+                          accessibilityRole="button"
+                          accessibilityLabel={t.recentJobs}
+                        >
+                          <View style={styles.historyCopy}>
+                            <Text style={styles.historyTitle}>{t.jobPages(item.pageCount)}</Text>
+                            <Text style={styles.historyMeta}>{formatJobTime(item.createdAt, locale)}</Text>
+                          </View>
+                          <View style={styles.historyStatus}>
+                            {isOpenStatus(item.status) ? (
+                              <ActivityIndicator color="#111111" size="small" />
+                            ) : null}
+                            <Text style={styles.historyStatusLabel}>{historyStatusLabel(t, item.status)}</Text>
+                            <Text style={styles.meChevron}>›</Text>
+                          </View>
+                        </Pressable>
+                      </View>
+                    ))
+                  )}
+                </View>
+              <Text style={styles.meCopy}>{t.historyHint}</Text>
               <View style={styles.meTable}>
                 <Pressable
                   style={styles.meRow}
@@ -1096,17 +1028,20 @@ export default function App() {
                     clearAccessToken();
                     setSignedIn(false);
                     setAccount(FAKE_ACCOUNT);
+                    rememberHistory([]);
+                    setOpenJobId(null);
                     setTab('home');
                   }}
                 >
                   <Text style={styles.meRowLabel}>{t.logout}</Text>
                 </Pressable>
               </View>
-              <Text style={styles.meCopy}>{t.meCopy}</Text>
+                </>
+              )}
             </View>
           ) : (
             <>
-              {shownPages.length === 0 && phase === 'editing' ? (
+              {shownPages.length === 0 ? (
                 <Text style={styles.empty}>{t.empty}</Text>
               ) : null}
 
@@ -1115,108 +1050,43 @@ export default function App() {
               ) : null}
 
               {shownPages.length > 0 ? (
-                <View
-                  ref={gridRef}
-                  collapsable={false}
-                  style={styles.pageGrid}
-                  onLayout={measureGrid}
-                >
+                <View style={styles.pageGrid}>
                   {shownPages.map((uri, index) => {
                     const sheet = sheets[index];
                     if (sheet == null) {
                       return null;
                     }
-                    const dragging = drag?.id === sheet.id;
                     return (
-                    <View key={sheet.id} style={[styles.gridCell, dragging ? styles.gridCellDragging : null]}>
+                    <View key={sheet.id} style={styles.gridCell}>
                       <Pressable
                         style={styles.gridThumb}
-                        delayLongPress={220}
                         onPress={() => {
                           setImageNotice(null);
-                          setSelectedPage({ uri, index });
+                          setSelectedPage(index);
                         }}
-                        onLongPress={
-                          canReorder && sheet.processed != null
-                            ? (event) => {
-                                const { pageX, pageY } = event.nativeEvent;
-                                const next = {
-                                  id: sheet.id,
-                                  from: index,
-                                  x: pageX,
-                                  y: pageY,
-                                  uri,
-                                };
-                                dragRef.current = next;
-                                setDrag(next);
-                                gridRef.current?.measureInWindow((x, y, width, height) => {
-                                  gridFrame.current = { x, y, width, height };
-                                });
-                              }
-                            : undefined
-                        }
-                        onTouchMove={onDragMove}
-                        onTouchEnd={endDrag}
-                        onTouchCancel={endDrag}
                       >
                         <Image source={{ uri }} style={styles.gridImage} resizeMode="cover" />
                         <View style={styles.gridIndex}>
                           <Text style={styles.gridIndexLabel}>{index + 1}</Text>
                         </View>
                       </Pressable>
-                      {sheet.processed != null ? (
-                        <View style={styles.gridDoneDot} />
-                      ) : null}
-                      {phase !== 'processing' &&
-                      drag == null &&
-                      sheet.processed != null &&
-                      !savedPhotoIds.includes(sheet.id) ? (
-                        <Pressable
-                          style={styles.gridDownload}
-                          disabled={sharing || savingPage != null}
-                          onPress={() => void shareImage(uri, index)}
-                          hitSlop={6}
-                          accessibilityRole="button"
-                          accessibilityLabel={t.downloadImage}
-                        >
-                          {savingPage === index ? (
-                            <ActivityIndicator color="#111111" size="small" />
-                          ) : (
-                            <Text style={styles.gridDownloadLabel}>↓</Text>
-                          )}
-                        </Pressable>
-                      ) : null}
-                      {phase !== 'processing' && sheet.processed == null && processedCount > 0 ? (
-                        <View style={styles.gridPending}>
-                          <Text style={styles.gridPendingLabel}>{t.pending}</Text>
-                        </View>
-                      ) : null}
-                      {phase !== 'processing' && drag == null ? (
-                        <Pressable
-                          style={styles.gridRemove}
-                          onPress={() => removeSheet(index)}
-                          hitSlop={6}
-                        >
-                          <Text style={styles.gridRemoveLabel}>×</Text>
-                        </Pressable>
-                      ) : null}
+                      <Pressable
+                        style={styles.gridRemove}
+                        onPress={() => removeSheet(index)}
+                        hitSlop={6}
+                      >
+                        <Text style={styles.gridRemoveLabel}>×</Text>
+                      </Pressable>
                     </View>
                     );
                   })}
                 </View>
               ) : null}
 
-              {phase === 'processing' ? (
-                <View>
-                  <View style={styles.statusRow}>
-                    <ActivityIndicator color="#111111" />
-                    <Text style={styles.status}>{t.clearing}</Text>
-                  </View>
-                  {job ? (
-                    <Text selectable style={styles.jobId}>
-                      {t.jobId(job.id)}
-                    </Text>
-                  ) : null}
+              {submitting ? (
+                <View style={styles.statusRow}>
+                  <ActivityIndicator color="#111111" />
+                  <Text style={styles.status}>{t.submitting}</Text>
                 </View>
               ) : null}
 
@@ -1226,44 +1096,54 @@ export default function App() {
         </View>
       </ScrollView>
 
-      {drag != null ? (
-        <View
-          pointerEvents="none"
-          style={[
-            styles.dragGhost,
-            {
-              width: Math.max(72, (windowWidth - 40) / 3 - 8),
-              height: Math.max(72, (windowWidth - 40) / 3 - 8),
-              left: drag.x - Math.max(72, (windowWidth - 40) / 3 - 8) / 2,
-              top: drag.y - Math.max(72, (windowWidth - 40) / 3 - 8) / 2,
-            },
-          ]}
-        >
-          <Image source={{ uri: drag.uri }} style={styles.dragGhostImage} resizeMode="cover" />
-        </View>
-      ) : null}
-
       <View style={styles.tabDock}>
         <View style={styles.tabBar}>
-          <Pressable style={styles.tabItem} onPress={() => setTab('home')}>
-            <View style={styles.homeGrid}>
-              <View style={[styles.homeDot, tab === 'home' ? styles.tabIconOn : styles.tabIconOff]} />
-              <View style={[styles.homeDot, tab === 'home' ? styles.tabIconOn : styles.tabIconOff]} />
-              <View style={[styles.homeDot, tab === 'home' ? styles.tabIconOn : styles.tabIconOff]} />
-              <View style={[styles.homeDot, tab === 'home' ? styles.tabIconOn : styles.tabIconOff]} />
-            </View>
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              styles.tabIndicator,
+              {
+                transform: [{ translateX: tabIndicatorX }, { scaleX: tabIndicatorStretch }],
+              },
+            ]}
+          />
+          <Pressable
+            style={styles.tabItem}
+            onPress={() => setTab('home')}
+            onLayout={(event) => {
+              const { x, width } = event.nativeEvent.layout;
+              placeTab('home', x, width);
+            }}
+          >
+            <Animated.View style={{ transform: [{ scale: homeBump }] }}>
+              <View style={styles.homeGrid}>
+                <View style={[styles.homeDot, tab === 'home' ? styles.tabIconOn : styles.tabIconOff]} />
+                <View style={[styles.homeDot, tab === 'home' ? styles.tabIconOn : styles.tabIconOff]} />
+                <View style={[styles.homeDot, tab === 'home' ? styles.tabIconOn : styles.tabIconOff]} />
+                <View style={[styles.homeDot, tab === 'home' ? styles.tabIconOn : styles.tabIconOff]} />
+              </View>
+            </Animated.View>
             <Text style={[styles.tabLabel, tab === 'home' ? styles.tabOn : null]}>{t.home}</Text>
           </Pressable>
           <View style={styles.tabCamSlot} />
-          <Pressable style={styles.tabItem} onPress={() => requestAuth('me')}>
-            <View style={styles.personIcon}>
-              <View style={[styles.personHead, tab === 'me' ? styles.tabIconOnBorder : styles.tabIconOffBorder]} />
-              <View style={[styles.personBody, tab === 'me' ? styles.tabIconOnBorder : styles.tabIconOffBorder]} />
-            </View>
+          <Pressable
+            style={styles.tabItem}
+            onPress={() => requestAuth('me')}
+            onLayout={(event) => {
+              const { x, width } = event.nativeEvent.layout;
+              placeTab('me', x, width);
+            }}
+          >
+            <Animated.View style={{ transform: [{ scale: meBump }] }}>
+              <View style={styles.personIcon}>
+                <View style={[styles.personHead, tab === 'me' ? styles.tabIconOnBorder : styles.tabIconOffBorder]} />
+                <View style={[styles.personBody, tab === 'me' ? styles.tabIconOnBorder : styles.tabIconOffBorder]} />
+              </View>
+            </Animated.View>
             <Text style={[styles.tabLabel, tab === 'me' ? styles.tabOn : null]}>{t.me}</Text>
           </Pressable>
         </View>
-        <Pressable style={styles.tabCamWrap} disabled={busy} onPress={() => void scan()}>
+        <Pressable style={styles.tabCamWrap} disabled={submitting} onPress={() => void scan()}>
           <View style={styles.tabCam}>
             <View style={styles.tabCamGlyph}>
               <View style={styles.tabCamFlash} />
@@ -1274,30 +1154,6 @@ export default function App() {
           </View>
         </Pressable>
       </View>
-
-      <Modal
-        visible={resetOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={closeReset}
-      >
-        <View style={styles.helpScrim}>
-          <Pressable style={styles.confirmDismiss} onPress={closeReset} />
-          <View style={styles.helpCard}>
-            <Text style={styles.helpTitle}>{t.againConfirm}</Text>
-            <Text style={styles.helpCopy}>{t.againConfirmCopy}</Text>
-            <View style={styles.helpActions}>
-              <Pressable style={styles.helpCancel} onPress={closeReset}>
-                <Text style={styles.helpCancelLabel}>{t.cancel}</Text>
-              </Pressable>
-              <Pressable style={styles.helpAction} onPress={applyReset}>
-                <Text style={styles.confirmOkLabel}>{t.confirm}</Text>
-              </Pressable>
-            </View>
-          </View>
-          <Pressable style={styles.confirmDismiss} onPress={closeReset} />
-        </View>
-      </Modal>
 
       <Modal
         visible={optionHelp != null}
@@ -1359,13 +1215,225 @@ export default function App() {
   );
 }
 
-function previewPage(path: string): number | null {
-  const matched = /\/preview\/(\d+)$/.exec(path);
-  if (matched == null) {
-    return null;
+function shouldPollJob(job: HistoryJob): boolean {
+  if (isOpenStatus(job.status)) {
+    return true;
   }
-  const page = Number(matched[1]);
-  return Number.isInteger(page) ? page : null;
+  return job.status === 'succeeded' && job.previewUris.length === 0;
+}
+
+function historyStatusLabel(t: Copy, status: HistoryJob['status']): string {
+  switch (status) {
+    case 'pending':
+      return t.jobQueued;
+    case 'running':
+      return t.jobRunning;
+    case 'succeeded':
+      return t.jobDone;
+    case 'failed':
+      return t.jobFailedStatus;
+    case 'expired':
+      return t.jobExpired;
+    default:
+      return status;
+  }
+}
+
+function formatJobTime(iso: string, locale: Locale): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return '';
+  }
+  const hour = String(date.getHours()).padStart(2, '0');
+  const minute = String(date.getMinutes()).padStart(2, '0');
+  if (locale === 'en') {
+    return date.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  }
+  return `${date.getMonth() + 1}/${date.getDate()} ${hour}:${minute}`;
+}
+
+function HistoryDetail({
+  job,
+  locale,
+  t,
+  sharing,
+  savingPage,
+  onBack,
+  onOpenPage,
+  onSavePage,
+  onPdf,
+  onRetry,
+}: {
+  job: HistoryJob;
+  locale: Locale;
+  t: Copy;
+  sharing: boolean;
+  savingPage: number | null;
+  onBack: () => void;
+  onOpenPage: (index: number) => void;
+  onSavePage: (index: number, uri: string) => void;
+  onPdf: () => void;
+  onRetry: () => void;
+}) {
+  const open = isOpenStatus(job.status);
+  const enter = useRef(new Animated.Value(0)).current;
+  const pulse = useRef(new Animated.Value(1)).current;
+  const previews = useRef(new Animated.Value(job.previewUris.length > 0 ? 1 : 0)).current;
+  const closing = useRef(false);
+
+  useEffect(() => {
+    closing.current = false;
+    enter.setValue(0);
+    Animated.spring(enter, {
+      toValue: 1,
+      friction: 8,
+      tension: 72,
+      useNativeDriver: true,
+    }).start();
+  }, [enter, job.id]);
+
+  useEffect(() => {
+    if (!open) {
+      pulse.stopAnimation();
+      pulse.setValue(1);
+      return;
+    }
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulse, { toValue: 0.42, duration: 700, useNativeDriver: true }),
+        Animated.timing(pulse, { toValue: 1, duration: 700, useNativeDriver: true }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [open, pulse]);
+
+  useEffect(() => {
+    if (job.previewUris.length === 0) {
+      previews.setValue(0);
+      return;
+    }
+    Animated.timing(previews, { toValue: 1, duration: 320, useNativeDriver: true }).start();
+  }, [job.previewUris.length, previews]);
+
+  function dismiss() {
+    if (closing.current) {
+      return;
+    }
+    closing.current = true;
+    Animated.timing(enter, { toValue: 0, duration: 160, useNativeDriver: true }).start(({ finished }) => {
+      if (finished) {
+        onBack();
+      } else {
+        closing.current = false;
+      }
+    });
+  }
+
+  return (
+    <Animated.View
+      style={[
+        styles.historyDetail,
+        {
+          opacity: enter,
+          transform: [
+            {
+              translateY: enter.interpolate({
+                inputRange: [0, 1],
+                outputRange: [16, 0],
+              }),
+            },
+          ],
+        },
+      ]}
+    >
+      <View style={styles.meTable}>
+        <View style={styles.historyCardRow}>
+          <Pressable
+            onPress={dismiss}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel={t.back}
+            style={({ pressed }) => [styles.historyBackHit, pressed ? styles.historyBackPressed : null]}
+          >
+            <Text style={styles.historyBackMark}>‹</Text>
+          </Pressable>
+          <View style={styles.historyCopy}>
+            <Text style={styles.historyTitle}>{t.jobPages(job.pageCount)}</Text>
+            <Text style={styles.historyMeta}>{formatJobTime(job.createdAt, locale)}</Text>
+          </View>
+          <View style={styles.historyStatus}>
+            {open ? (
+              <Animated.View style={[styles.historyPulseDot, { opacity: pulse }]} />
+            ) : null}
+            <Text style={styles.historyStatusLabel}>{historyStatusLabel(t, job.status)}</Text>
+          </View>
+        </View>
+      </View>
+      {job.error != null && job.error !== '' && job.error !== t.previewFailed ? (
+        <Text style={styles.historyError}>{localizeApiMessage(t, job.error)}</Text>
+      ) : null}
+      {job.status === 'expired' ? <Text style={styles.historyError}>{t.jobNotFound}</Text> : null}
+      {open ? (
+        <Animated.View style={[styles.statusRow, { opacity: pulse }]}>
+          <ActivityIndicator color="#111111" />
+          <Text style={styles.status}>{job.status === 'pending' ? t.jobQueued : t.jobRunning}</Text>
+        </Animated.View>
+      ) : null}
+      {job.status === 'succeeded' && job.previewUris.length === 0 && (job.error == null || job.error === '') ? (
+        <View style={styles.statusRow}>
+          <ActivityIndicator color="#111111" />
+          <Text style={styles.status}>{t.loadingPreview}</Text>
+        </View>
+      ) : null}
+      {job.previewUris.length > 0 ? (
+        <Animated.View style={{ opacity: previews }}>
+          <View style={styles.pageGrid}>
+            {job.previewUris.map((uri, index) => (
+              <View key={`${job.id}-${index}`} style={styles.gridCell}>
+                <Pressable
+                  style={({ pressed }) => [styles.gridThumb, pressed ? styles.historyRowPressed : null]}
+                  onPress={() => onOpenPage(index)}
+                >
+                  <Image source={{ uri }} style={styles.gridImage} resizeMode="cover" />
+                  <View style={styles.gridIndex}>
+                    <Text style={styles.gridIndexLabel}>{index + 1}</Text>
+                  </View>
+                </Pressable>
+                {job.savedPages.includes(index) ? null : (
+                  <Pressable
+                    style={({ pressed }) => [styles.gridDownload, pressed ? styles.historyBackPressed : null]}
+                    disabled={sharing || savingPage != null}
+                    onPress={() => onSavePage(index, uri)}
+                    hitSlop={6}
+                    accessibilityRole="button"
+                    accessibilityLabel={t.downloadImage}
+                  >
+                    {savingPage === index ? (
+                      <ActivityIndicator color="#111111" size="small" />
+                    ) : (
+                      <Text style={styles.gridDownloadLabel}>↓</Text>
+                    )}
+                  </Pressable>
+                )}
+              </View>
+            ))}
+          </View>
+          <Pressable
+            style={({ pressed }) => [styles.resultPrimary, pressed ? styles.historyRowPressed : null]}
+            disabled={sharing}
+            onPress={onPdf}
+          >
+            <Text style={styles.resultPrimaryLabel}>{sharing ? t.preparingPdf : t.downloadPdf}</Text>
+          </Pressable>
+        </Animated.View>
+      ) : job.status === 'succeeded' && job.error != null && job.error !== '' ? (
+        <Pressable onPress={onRetry} style={styles.historyRetry}>
+          <Text style={styles.historyRetryLabel}>{t.previewFailed}</Text>
+        </Pressable>
+      ) : null}
+    </Animated.View>
+  );
 }
 
 async function loadPreviews(job: Job): Promise<string[]> {
@@ -1398,24 +1466,6 @@ function isCancel(error: unknown): boolean {
   return /cancel/i.test(message);
 }
 
-function AddPagesIcon() {
-  return (
-    <View style={styles.addIcon}>
-      <View style={styles.addIconH} />
-      <View style={styles.addIconV} />
-    </View>
-  );
-}
-
-function AgainIcon({ color = '#111111' }: { color?: string }) {
-  return (
-    <View style={styles.againIcon}>
-      <View style={[styles.againArc, { borderColor: color, borderTopColor: 'transparent' }]} />
-      <View style={[styles.againHead, { borderBottomColor: color }]} />
-    </View>
-  );
-}
-
 const VIEWABILITY = { itemVisiblePercentThreshold: 60 };
 const THUMB_WIDTH = 56;
 const THUMB_GAP = 8;
@@ -1423,14 +1473,9 @@ const THUMB_STRIDE = THUMB_WIDTH + THUMB_GAP;
 
 function ImageViewer({
   pages,
-  originals,
   startIndex,
   backLabel,
   pageLabel,
-  seeBefore,
-  seeAfter,
-  beforeLabel,
-  afterLabel,
   downloadLabel,
   saving,
   notice,
@@ -1441,14 +1486,9 @@ function ImageViewer({
   onBack,
 }: {
   pages: string[];
-  originals: string[];
   startIndex: number;
   backLabel: string;
   pageLabel: (n: number, total: number) => string;
-  seeBefore: string;
-  seeAfter: string;
-  beforeLabel: string;
-  afterLabel: string;
   downloadLabel: string;
   saving: boolean;
   notice: string | null;
@@ -1460,16 +1500,13 @@ function ImageViewer({
 }) {
   const { width } = useWindowDimensions();
   const [current, setCurrent] = useState(startIndex);
-  const [showBefore, setShowBefore] = useState(false);
-  const currentCanCompare =
-    originals[current] != null && pages[current] != null && originals[current] !== pages[current];
   const pagerRef = useRef(null as FlatList<string> | null);
   const thumbRef = useRef(null as FlatList<string> | null);
   const skipThumbSync = useRef(true);
   const pageChangeRef = useRef(onPageChange);
   pageChangeRef.current = onPageChange;
   const pageRef = useRef(startIndex);
-  const onViewableItemsChanged = useRef(({ viewableItems }: { viewableItems: ViewToken[] }) => {
+  const onViewableItemsChanged = useRef(({ viewableItems }: { viewableItems: { index?: number | null }[] }) => {
     const next = viewableItems[0]?.index;
     if (next != null) {
       if (next !== pageRef.current) {
@@ -1519,37 +1556,22 @@ function ImageViewer({
           <Text style={styles.backLabel}>{backLabel}</Text>
         </Pressable>
         <Text style={styles.viewerTitle}>{pageLabel(current + 1, pages.length)}</Text>
-        {currentCanCompare ? (
-          <Pressable style={styles.viewerCompare} onPress={() => setShowBefore((current) => !current)}>
-            <Text style={styles.viewerCompareLabel}>{showBefore ? seeAfter : seeBefore}</Text>
-          </Pressable>
-        ) : (
-          <View style={styles.backSpacer} />
-        )}
+        <View style={styles.backSpacer} />
       </View>
-      {currentCanCompare ? (
-        <View style={styles.viewerMode} pointerEvents="none">
-          <Text style={styles.viewerModeLabel}>{showBefore ? beforeLabel : afterLabel}</Text>
-        </View>
-      ) : null}
       <FlatList
         ref={pagerRef}
         style={styles.viewerPager}
         data={pages}
-        extraData={showBefore}
         horizontal
         pagingEnabled
         initialScrollIndex={startIndex}
         getItemLayout={(_, index) => ({ length: width, offset: width * index, index })}
         keyExtractor={(_, index) => String(index)}
-        renderItem={({ item, index }) => {
-          const uri = showBefore && originals[index] != null ? originals[index] : item;
-          return (
-            <View style={{ width, flex: 1 }} collapsable={false}>
-              <ZoomableImage key={uri} uri={uri} />
-            </View>
-          );
-        }}
+        renderItem={({ item }) => (
+          <View style={{ width, flex: 1 }} collapsable={false}>
+            <ZoomableImage uri={item} />
+          </View>
+        )}
         onViewableItemsChanged={onViewableItemsChanged}
         viewabilityConfig={VIEWABILITY}
         showsHorizontalScrollIndicator={false}
@@ -1559,7 +1581,7 @@ function ImageViewer({
         removeClippedSubviews={false}
         onScrollToIndexFailed={() => undefined}
       />
-      {currentCanCompare && (saved[current] !== true || notice != null) ? (
+      {pages[current] != null && (saved[current] !== true || notice != null) ? (
         <View style={styles.viewerDownloadWrap}>
           {notice != null ? (
             <Text style={[styles.viewerDownloadNotice, noticeOk ? styles.viewerDownloadSaved : null]}>
@@ -1980,17 +2002,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  helpDotDark: {
-    borderColor: '#FFFFFF',
-  },
   helpMark: {
     color: '#111111',
     fontSize: 11,
     fontWeight: '800',
     marginTop: -0.5,
-  },
-  helpMarkDark: {
-    color: '#FFFFFF',
   },
   cropLabel: {
     fontSize: 13,
@@ -2077,26 +2093,6 @@ const styles = StyleSheet.create({
     aspectRatio: 1,
     padding: 4,
   },
-  gridCellDragging: {
-    opacity: 0.35,
-  },
-  dragGhost: {
-    position: 'absolute',
-    zIndex: 40,
-    borderRadius: 16,
-    overflow: 'hidden',
-    backgroundColor: '#FFFFFF',
-    transform: [{ scale: 1.06 }],
-    shadowColor: '#111111',
-    shadowOpacity: 0.22,
-    shadowRadius: 12,
-    shadowOffset: { width: 0, height: 8 },
-    elevation: 10,
-  },
-  dragGhostImage: {
-    width: '100%',
-    height: '100%',
-  },
   gridThumb: {
     flex: 1,
     borderRadius: 16,
@@ -2123,31 +2119,6 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 12,
     fontWeight: '700',
-  },
-  gridDoneDot: {
-    position: 'absolute',
-    left: 10,
-    top: 10,
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    backgroundColor: '#22C55E',
-    borderWidth: 2,
-    borderColor: '#FFFFFF',
-  },
-  gridPending: {
-    position: 'absolute',
-    left: 8,
-    top: 8,
-    borderRadius: 10,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    backgroundColor: '#FFD600',
-  },
-  gridPendingLabel: {
-    color: '#111111',
-    fontSize: 11,
-    fontWeight: '800',
   },
   gridRemove: {
     position: 'absolute',
@@ -2253,31 +2224,6 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '700',
   },
-  jobId: {
-    marginTop: 8,
-    color: '#888888',
-    fontSize: 13,
-    fontVariant: ['tabular-nums'],
-  },
-  resultCard: {
-    backgroundColor: '#111111',
-    borderRadius: 28,
-    paddingHorizontal: 22,
-    paddingVertical: 20,
-  },
-  resultTitle: {
-    color: '#FFFFFF',
-    fontSize: 28,
-    fontWeight: '800',
-    textAlign: 'center',
-  },
-  resultHint: {
-    marginTop: 8,
-    color: '#FFD600',
-    fontSize: 15,
-    fontWeight: '700',
-    textAlign: 'center',
-  },
   resultPrimary: {
     marginTop: 16,
     backgroundColor: '#FFD600',
@@ -2289,102 +2235,6 @@ const styles = StyleSheet.create({
     color: '#111111',
     fontWeight: '800',
     fontSize: 18,
-  },
-  resultCropRow: {
-    marginTop: 14,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
-    paddingHorizontal: 12,
-  },
-  resultCropLabel: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#FFFFFF',
-  },
-  resultRow: {
-    marginTop: 12,
-    flexDirection: 'row',
-    gap: 12,
-  },
-  resultSecondary: {
-    flex: 1,
-    backgroundColor: '#FFFFFF',
-    borderRadius: 22,
-    paddingVertical: 16,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-  },
-  resultSecondaryLabel: {
-    color: '#111111',
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  addIcon: {
-    width: 16,
-    height: 16,
-    borderRadius: 8,
-    borderWidth: 1.8,
-    borderColor: '#111111',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  addIconH: {
-    position: 'absolute',
-    width: 8,
-    height: 1.8,
-    borderRadius: 1,
-    backgroundColor: '#111111',
-  },
-  addIconV: {
-    position: 'absolute',
-    width: 1.8,
-    height: 8,
-    borderRadius: 1,
-    backgroundColor: '#111111',
-  },
-  againIcon: {
-    width: 16,
-    height: 16,
-  },
-  againArc: {
-    position: 'absolute',
-    top: 1,
-    left: 1,
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    borderWidth: 1.8,
-    borderTopColor: 'transparent',
-  },
-  againHead: {
-    position: 'absolute',
-    top: 0,
-    right: 1,
-    width: 0,
-    height: 0,
-    borderLeftWidth: 3.5,
-    borderRightWidth: 3.5,
-    borderBottomWidth: 5,
-    borderLeftColor: 'transparent',
-    borderRightColor: 'transparent',
-    transform: [{ rotate: '45deg' }],
-  },
-  resultAgain: {
-    marginTop: 4,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: 10,
-  },
-  resultAgainLabel: {
-    color: '#6E6E6E',
-    fontSize: 15,
-    fontWeight: '700',
   },
   mePage: {
     gap: 14,
@@ -2595,17 +2445,89 @@ const styles = StyleSheet.create({
     lineHeight: 20,
     color: '#8A8A8A',
   },
-  homeChip: {
-    marginTop: 20,
-    alignSelf: 'flex-start',
-    backgroundColor: '#FFD600',
-    borderRadius: 18,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
+  historyRow: {
+    minHeight: 64,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 10,
   },
-  homeChipLabel: {
+  historyRowPressed: {
+    opacity: 0.55,
+  },
+  historyCardRow: {
+    minHeight: 64,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  historyBackHit: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#F4F4F4',
+  },
+  historyBackPressed: {
+    transform: [{ scale: 0.9 }],
+  },
+  historyBackMark: {
+    fontSize: 28,
+    fontWeight: '500',
     color: '#111111',
+    marginTop: -2,
+  },
+  historyPulseDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#FFD600',
+  },
+  historyCopy: {
+    flex: 1,
+    paddingRight: 12,
+  },
+  historyTitle: {
+    fontSize: 16,
     fontWeight: '800',
+    color: '#111111',
+  },
+  historyMeta: {
+    marginTop: 4,
+    fontSize: 13,
+    color: '#8A8A8A',
+  },
+  historyStatus: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  historyStatusLabel: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#6E6E6E',
+  },
+  historyEmpty: {
+    paddingVertical: 16,
+    fontSize: 14,
+    color: '#8A8A8A',
+  },
+  historyDetail: {
+    gap: 14,
+  },
+  historyError: {
+    fontSize: 14,
+    lineHeight: 20,
+    color: '#C62828',
+  },
+  historyRetry: {
+    alignSelf: 'flex-start',
+  },
+  historyRetryLabel: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#111111',
+    textDecorationLine: 'underline',
   },
   confirmDismiss: {
     flex: 1,
@@ -2639,30 +2561,6 @@ const styles = StyleSheet.create({
   },
   helpClose: {
     marginTop: 20,
-    backgroundColor: '#FFD600',
-    borderRadius: 18,
-    paddingVertical: 14,
-    alignItems: 'center',
-  },
-  helpActions: {
-    marginTop: 20,
-    flexDirection: 'row',
-    gap: 12,
-  },
-  helpCancel: {
-    flex: 1,
-    backgroundColor: '#F4F4F4',
-    borderRadius: 18,
-    paddingVertical: 14,
-    alignItems: 'center',
-  },
-  helpCancelLabel: {
-    color: '#111111',
-    fontSize: 16,
-    fontWeight: '800',
-  },
-  helpAction: {
-    flex: 1,
     backgroundColor: '#FFD600',
     borderRadius: 18,
     paddingVertical: 14,
@@ -2754,6 +2652,15 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: 36,
     paddingBottom: 18,
+  },
+  tabIndicator: {
+    position: 'absolute',
+    left: 0,
+    bottom: 12,
+    width: 22,
+    height: 3,
+    borderRadius: 2,
+    backgroundColor: '#FFD600',
   },
   tabItem: {
     width: 72,
@@ -2887,27 +2794,6 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 16,
     fontWeight: '700',
-  },
-  viewerCompare: {
-    backgroundColor: '#FFD600',
-    borderRadius: 14,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    alignItems: 'center',
-  },
-  viewerCompareLabel: {
-    color: '#111111',
-    fontSize: 13,
-    fontWeight: '800',
-  },
-  viewerMode: {
-    alignItems: 'center',
-    paddingBottom: 8,
-  },
-  viewerModeLabel: {
-    color: '#FFD600',
-    fontSize: 13,
-    fontWeight: '800',
   },
   viewerPager: {
     flex: 1,
