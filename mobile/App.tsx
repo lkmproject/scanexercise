@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator,
   Animated,
@@ -45,6 +45,8 @@ type Sheet = {
   original: string;
   bytes: number;
 };
+
+const PREVIEW_JOBS = 3;
 
 const FAKE_ACCOUNT = {
   name: 'Kwongming',
@@ -131,6 +133,180 @@ function FlagSwitch({
   );
 }
 
+function usePopupProgress(visible: boolean) {
+  const [mounted, setMounted] = useState(visible);
+  const progress = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  const wasVisible = useRef(visible);
+
+  useEffect(() => {
+    const closing = wasVisible.current && !visible;
+    wasVisible.current = visible;
+    let alive = true;
+    if (visible) {
+      setMounted(true);
+      progress.stopAnimation();
+      progress.setValue(0);
+      Animated.spring(progress, {
+        toValue: 1,
+        friction: 8,
+        tension: 72,
+        useNativeDriver: true,
+      }).start();
+      return () => {
+        alive = false;
+        progress.stopAnimation();
+      };
+    }
+    if (!closing) {
+      return;
+    }
+    Animated.timing(progress, { toValue: 0, duration: 180, useNativeDriver: true }).start(({ finished }) => {
+      if (finished && alive) {
+        setMounted(false);
+      }
+    });
+    return () => {
+      alive = false;
+      progress.stopAnimation();
+    };
+  }, [progress, visible]);
+
+  return { mounted: mounted || visible, progress };
+}
+
+function PopupLayer({
+  visible,
+  onClose,
+  placement,
+  scrimStyle,
+  cardStyle,
+  children,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  placement: 'center' | 'bottom';
+  scrimStyle: object;
+  cardStyle: object;
+  children: ReactNode;
+}) {
+  const { mounted, progress } = usePopupProgress(visible);
+  if (!mounted) {
+    return null;
+  }
+  const cardMotion = {
+    opacity: progress,
+    transform: [
+      {
+        translateY: progress.interpolate({
+          inputRange: [0, 1],
+          outputRange: [placement === 'bottom' ? 56 : 20, 0],
+        }),
+      },
+      {
+        scale: progress.interpolate({
+          inputRange: [0, 1],
+          outputRange: [placement === 'center' ? 0.92 : 1, 1],
+        }),
+      },
+    ],
+  };
+  return (
+    <Modal transparent visible={mounted} animationType="none" onRequestClose={onClose}>
+      <View style={styles.popupRoot} pointerEvents="box-none">
+        <Animated.View pointerEvents="none" style={[styles.popupDim, { opacity: progress }]} />
+        <View style={scrimStyle}>
+          {placement === 'bottom' ? (
+            <>
+              <Pressable style={styles.aboutDismiss} onPress={onClose} />
+              <Animated.View style={[cardStyle, cardMotion]}>{children}</Animated.View>
+            </>
+          ) : (
+            <>
+              <Pressable style={styles.confirmDismiss} onPress={onClose} />
+              <Animated.View style={[cardStyle, cardMotion]}>{children}</Animated.View>
+              <Pressable style={styles.confirmDismiss} onPress={onClose} />
+            </>
+          )}
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+function FlashBanner({
+  message,
+  style,
+  from = -18,
+  children,
+}: {
+  message: string | null;
+  style: object;
+  from?: number;
+  children: (text: string) => ReactNode;
+}) {
+  const hold = useRef(message);
+  if (message != null) {
+    hold.current = message;
+  }
+  const { mounted, progress } = usePopupProgress(message != null);
+  const text = hold.current;
+  if (!mounted || text == null) {
+    return null;
+  }
+  return (
+    <Animated.View
+      style={[
+        style,
+        {
+          opacity: progress,
+          transform: [
+            {
+              translateY: progress.interpolate({
+                inputRange: [0, 1],
+                outputRange: [from, 0],
+              }),
+            },
+          ],
+        },
+      ]}
+    >
+      {children(text)}
+    </Animated.View>
+  );
+}
+
+function GridCell({ children, style }: { children: ReactNode; style: object }) {
+  const enter = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.spring(enter, {
+      toValue: 1,
+      friction: 7,
+      tension: 80,
+      useNativeDriver: true,
+    }).start();
+  }, [enter]);
+  return (
+    <Animated.View
+      style={[
+        style,
+        {
+          opacity: enter,
+          transform: [
+            {
+              scale: enter.interpolate({
+                inputRange: [0, 1],
+                outputRange: [0.82, 1],
+              }),
+            },
+          ],
+        },
+      ]}
+    >
+      {children}
+    </Animated.View>
+  );
+}
+
 export default function App() {
   const [sheets, setSheets] = useState<Sheet[]>([]);
   const [history, setHistory] = useState<HistoryJob[]>([]);
@@ -148,16 +324,24 @@ export default function App() {
   const tabIndicatorStretch = useRef(new Animated.Value(1)).current;
   const homeBump = useRef(new Animated.Value(1)).current;
   const meBump = useRef(new Animated.Value(1)).current;
+  const paneOpacity = useRef(new Animated.Value(1)).current;
+  const paneX = useRef(new Animated.Value(0)).current;
+  const albumBump = useRef(new Animated.Value(1)).current;
   const tabSlots = useRef({ home: 36, me: 220 });
   const [crop, setCrop] = useState(true);
   const [binarization, setBinarization] = useState(true);
   const [optionHelp, setOptionHelp] = useState<{ title: string; copy: string } | null>(null);
+  const helpHold = useRef(optionHelp);
+  if (optionHelp != null) {
+    helpHold.current = optionHelp;
+  }
   const [aboutOpen, setAboutOpen] = useState(false);
   const [locale, setLocale] = useState<Locale>(localeFromDevice);
   const [signedIn, setSignedIn] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [account, setAccount] = useState(FAKE_ACCOUNT);
   const [remainingBusy, setRemainingBusy] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const pendingAuth = useRef(null as 'me' | 'erase' | null);
   const t = copy[locale];
   const tRef = useRef(t);
@@ -169,6 +353,12 @@ export default function App() {
   const previewBusy = useRef(new Set<string>());
   const preparingIds = useRef(new Set<string>());
   const fittedUri = useRef(new Map<string, { uri: string; bytes: number }>());
+
+  useEffect(() => {
+    if (tab !== 'me') {
+      setHistoryOpen(false);
+    }
+  }, [tab]);
 
   useEffect(() => {
     void loadLocale().then(setLocale);
@@ -240,6 +430,25 @@ export default function App() {
     Animated.spring(bump, { toValue: 1, friction: 5, tension: 160, useNativeDriver: true }).start();
   }, [homeBump, meBump, tab, tabIndicatorStretch, tabIndicatorX]);
 
+  function goTab(next: Tab) {
+    if (next === tab) {
+      return;
+    }
+    const dir = next === 'me' ? 1 : -1;
+    paneX.setValue(22 * dir);
+    paneOpacity.setValue(0);
+    setTab(next);
+    Animated.parallel([
+      Animated.spring(paneX, {
+        toValue: 0,
+        friction: 8,
+        tension: 72,
+        useNativeDriver: true,
+      }),
+      Animated.timing(paneOpacity, { toValue: 1, duration: 200, useNativeDriver: true }),
+    ]).start();
+  }
+
   function placeTab(which: Tab, x: number, width: number) {
     const barWidth = 22;
     tabSlots.current[which] = x + (width - barWidth) / 2;
@@ -281,7 +490,7 @@ export default function App() {
 
   function addPages(uris: string[]) {
     setError(null);
-    setTab('home');
+    goTab('home');
     const room = MAX_PAGES - sheetsRef.current.length;
     const incoming = uris.slice(0, Math.max(room, 0));
     if (incoming.length === 0) {
@@ -413,8 +622,9 @@ export default function App() {
         }),
       );
       resetCapture();
+      setHistoryOpen(false);
       setOpenJobId(created.id);
-      setTab('me');
+      goTab('me');
     } catch (caught) {
       if (isUnauthorized(caught)) {
         openLogin();
@@ -431,7 +641,7 @@ export default function App() {
     pendingAuth.current = null;
     setSignedIn(false);
     setAccount(FAKE_ACCOUNT);
-    setTab('home');
+    goTab('home');
     setAuthOpen(true);
   }
 
@@ -563,7 +773,7 @@ export default function App() {
     const action = pendingAuth.current;
     pendingAuth.current = null;
     if (action === 'me') {
-      setTab('me');
+      goTab('me');
     }
     if (action === 'erase') {
       void submit();
@@ -573,7 +783,7 @@ export default function App() {
   function requestAuth(action: 'me' | 'erase') {
     if (signedIn && authHeaders().Authorization != null) {
       if (action === 'me') {
-        setTab('me');
+        goTab('me');
       }
       if (action === 'erase') {
         void submit();
@@ -699,6 +909,7 @@ export default function App() {
   const openJob = history.find((item) => item.id === openJobId) ?? null;
   const showBanner = tab === 'home' && !submitting;
   const showTiles = tab === 'home' && !submitting;
+  const meList = tab === 'me' && openJob == null;
 
   function addFromAlbum() {
     if (Platform.OS === 'ios') {
@@ -747,6 +958,20 @@ export default function App() {
     );
   }
 
+  const BodyWrap = meList ? View : ScrollView;
+  const paneMotion = {
+    opacity: paneOpacity,
+    transform: [{ translateX: paneX }],
+  };
+  const bodyWrapProps = meList
+    ? { style: [styles.body, styles.meScreen] }
+    : {
+        style: styles.body,
+        contentContainerStyle: styles.bodyScroll,
+        showsVerticalScrollIndicator: false,
+        stickyHeaderIndices: showTiles ? [showBanner ? 2 : 1] : [],
+      };
+
   return (
     <View style={styles.screen}>
       <StatusBar style="dark" />
@@ -754,47 +979,46 @@ export default function App() {
       <View style={styles.blobPink} />
       <View style={styles.blobPeach} />
 
-      {error != null ? (
-        <View style={styles.errorBanner}>
-          <View style={styles.errorBannerCopy}>
-            <Text style={styles.errorBannerText}>{error}</Text>
-            {openJobId ? (
-              <Text selectable style={styles.errorBannerJob}>
-                {t.jobId(openJobId)}
-              </Text>
-            ) : null}
-          </View>
-          <Pressable
-            onPress={() => setError(null)}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel={t.close}
-          >
-            <Text style={styles.errorBannerClose}>×</Text>
-          </Pressable>
-        </View>
-      ) : null}
+      <FlashBanner message={error} style={styles.errorBanner}>
+        {(text) => (
+          <>
+            <View style={styles.errorBannerCopy}>
+              <Text style={styles.errorBannerText}>{text}</Text>
+              {openJobId ? (
+                <Text selectable style={styles.errorBannerJob}>
+                  {t.jobId(openJobId)}
+                </Text>
+              ) : null}
+            </View>
+            <Pressable
+              onPress={() => setError(null)}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={t.close}
+            >
+              <Text style={styles.errorBannerClose}>×</Text>
+            </Pressable>
+          </>
+        )}
+      </FlashBanner>
 
-      {photoSaved != null && error == null ? (
-        <View style={styles.savedBanner}>
-          <Text style={styles.savedBannerText}>{photoSaved}</Text>
-          <Pressable
-            onPress={() => setPhotoSaved(null)}
-            hitSlop={8}
-            accessibilityRole="button"
-            accessibilityLabel={t.close}
-          >
-            <Text style={styles.savedBannerClose}>×</Text>
-          </Pressable>
-        </View>
-      ) : null}
+      <FlashBanner message={error == null ? photoSaved : null} style={styles.savedBanner}>
+        {(text) => (
+          <>
+            <Text style={styles.savedBannerText}>{text}</Text>
+            <Pressable
+              onPress={() => setPhotoSaved(null)}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={t.close}
+            >
+              <Text style={styles.savedBannerClose}>×</Text>
+            </Pressable>
+          </>
+        )}
+      </FlashBanner>
 
-      <ScrollView
-        contentContainerStyle={styles.bodyScroll}
-        showsVerticalScrollIndicator={false}
-        stickyHeaderIndices={showTiles ? [1] : []}
-        scrollEnabled
-      >
+      <BodyWrap {...bodyWrapProps}>
         <View style={styles.headerBlock}>
           <View style={styles.brandRow}>
             <View style={styles.logo}>
@@ -827,8 +1051,10 @@ export default function App() {
               })}
             </View>
           </View>
+        </View>
 
-          {showBanner ? (
+        {showBanner ? (
+          <Animated.View style={[styles.bannerWrap, paneMotion]}>
             <Pressable style={styles.banner} onPress={() => setAboutOpen(true)}>
               <View style={styles.bannerCopy}>
                 <Text style={styles.bannerTitle}>{t.bannerTitle}</Text>
@@ -845,13 +1071,34 @@ export default function App() {
                 <View style={styles.bannerRule} />
               </View>
             </Pressable>
-          ) : null}
-        </View>
+          </Animated.View>
+        ) : null}
 
         {showTiles ? (
-          <View style={styles.tilesSticky}>
+          <Animated.View style={[styles.tilesSticky, paneMotion]}>
             <View style={styles.tiles}>
-                <Pressable style={styles.tile} disabled={submitting} onPress={addFromAlbum}>
+                <Animated.View style={[styles.tileSlot, { transform: [{ scale: albumBump }] }]}>
+                <Pressable
+                  style={({ pressed }) => [styles.tile, pressed ? styles.tilePressed : null]}
+                  disabled={submitting}
+                  onPress={addFromAlbum}
+                  onPressIn={() => {
+                    Animated.spring(albumBump, {
+                      toValue: 0.94,
+                      friction: 6,
+                      tension: 180,
+                      useNativeDriver: true,
+                    }).start();
+                  }}
+                  onPressOut={() => {
+                    Animated.spring(albumBump, {
+                      toValue: 1,
+                      friction: 5,
+                      tension: 160,
+                      useNativeDriver: true,
+                    }).start();
+                  }}
+                >
                   <View>
                     <Text style={styles.tileTitle}>{t.album}</Text>
                     <Text style={styles.tileCopy}>
@@ -863,6 +1110,8 @@ export default function App() {
                     <View style={styles.plusV} />
                   </View>
                 </Pressable>
+                </Animated.View>
+                <View style={styles.tileSlot}>
                 <View style={[styles.tile, sheets.length === 0 || submitting ? styles.tileDisabled : null]}>
                   <View style={styles.tileHead}>
                     <Pressable disabled={submitting} onPress={() => requestAuth('erase')} style={styles.tileHeadCopy}>
@@ -898,13 +1147,14 @@ export default function App() {
                     labelStyle={styles.cropLabel}
                   />
                 </View>
+                </View>
             </View>
-          </View>
+          </Animated.View>
         ) : null}
 
-        <View style={styles.mainBlock}>
+        <Animated.View style={[styles.mainBlock, meList ? styles.mainFill : null, paneMotion]}>
           {tab === 'me' ? (
-            <View style={styles.mePage}>
+            <View style={[styles.mePage, meList ? styles.mePageFill : null]}>
               {openJob != null ? (
                 <HistoryDetail
                   job={openJob}
@@ -920,6 +1170,14 @@ export default function App() {
                   onSavePage={(index, uri) => void shareImage(uri, index, false, openJob.id)}
                   onPdf={() => void sharePdfFrom(openJob.previewUris)}
                   onRetry={() => void refreshHistoryJob(openJob.id)}
+                />
+              ) : historyOpen ? (
+                <HistoryList
+                  jobs={history}
+                  locale={locale}
+                  t={t}
+                  onBack={() => setHistoryOpen(false)}
+                  onOpen={(item) => openHistoryJob(item, setOpenJobId, (id) => void refreshHistoryJob(id))}
                 />
               ) : (
                 <>
@@ -956,48 +1214,7 @@ export default function App() {
                   </View>
                 </View>
               </View>
-                <View style={styles.meTable}>
-                  <View style={styles.meRow}>
-                    <Text style={styles.meRowLabel}>{t.recentJobs}</Text>
-                  </View>
-                  {history.length === 0 ? (
-                    <>
-                      <View style={styles.meDivider} />
-                      <Text style={styles.historyEmpty}>{t.noRecentJobs}</Text>
-                    </>
-                  ) : (
-                    history.map((item) => (
-                      <View key={item.id}>
-                        <View style={styles.meDivider} />
-                        <Pressable
-                          style={({ pressed }) => [styles.historyRow, pressed ? styles.historyRowPressed : null]}
-                          onPress={() => {
-                            setOpenJobId(item.id);
-                            if (shouldPollJob(item) || (item.status === 'succeeded' && item.previewUris.length === 0)) {
-                              void refreshHistoryJob(item.id);
-                            }
-                          }}
-                          accessibilityRole="button"
-                          accessibilityLabel={t.recentJobs}
-                        >
-                          <View style={styles.historyCopy}>
-                            <Text style={styles.historyTitle}>{t.jobPages(item.pageCount)}</Text>
-                            <Text style={styles.historyMeta}>{formatJobTime(item.createdAt, locale)}</Text>
-                          </View>
-                          <View style={styles.historyStatus}>
-                            {isOpenStatus(item.status) ? (
-                              <ActivityIndicator color="#111111" size="small" />
-                            ) : null}
-                            <Text style={styles.historyStatusLabel}>{historyStatusLabel(t, item.status)}</Text>
-                            <Text style={styles.meChevron}>›</Text>
-                          </View>
-                        </Pressable>
-                      </View>
-                    ))
-                  )}
-                </View>
-              <Text style={styles.meCopy}>{t.historyHint}</Text>
-              <View style={styles.meTable}>
+              <View style={[styles.meTable, styles.meFooter]}>
                 <Pressable
                   style={styles.meRow}
                   onPress={() => refreshRemaining(true)}
@@ -1030,12 +1247,57 @@ export default function App() {
                     setAccount(FAKE_ACCOUNT);
                     rememberHistory([]);
                     setOpenJobId(null);
-                    setTab('home');
+                    setHistoryOpen(false);
+                    goTab('home');
                   }}
                 >
                   <Text style={styles.meRowLabel}>{t.logout}</Text>
                 </Pressable>
               </View>
+                <View style={styles.meTable}>
+                  <View style={styles.meRow}>
+                    <Text style={styles.meRowLabel}>{t.recentJobs}</Text>
+                  </View>
+                  {history.length === 0 ? (
+                    <>
+                      <View style={styles.meDivider} />
+                      <Text style={styles.historyEmpty}>{t.noRecentJobs}</Text>
+                      <Text style={styles.historyHint}>{t.historyHint}</Text>
+                    </>
+                  ) : (
+                    <>
+                      {history.slice(0, PREVIEW_JOBS).map((item) => (
+                        <View key={item.id}>
+                          <View style={styles.meDivider} />
+                          <HistoryJobRow
+                            item={item}
+                            t={t}
+                            locale={locale}
+                            onPress={() => openHistoryJob(item, setOpenJobId, (id) => void refreshHistoryJob(id))}
+                          />
+                        </View>
+                      ))}
+                      {history.length > PREVIEW_JOBS ? (
+                        <>
+                          <View style={styles.meDivider} />
+                          <Pressable
+                            style={({ pressed }) => [styles.meRow, pressed ? styles.historyRowPressed : null]}
+                            onPress={() => setHistoryOpen(true)}
+                            accessibilityRole="button"
+                            accessibilityLabel={t.moreJobs}
+                          >
+                            <Text style={styles.meRowLabel}>{t.moreJobs}</Text>
+                            <View style={styles.meRowValue}>
+                              <Text style={styles.meChevron}>›</Text>
+                            </View>
+                          </Pressable>
+                        </>
+                      ) : (
+                        <Text style={styles.historyHint}>{t.historyHint}</Text>
+                      )}
+                    </>
+                  )}
+                </View>
                 </>
               )}
             </View>
@@ -1057,7 +1319,7 @@ export default function App() {
                       return null;
                     }
                     return (
-                    <View key={sheet.id} style={styles.gridCell}>
+                    <GridCell key={sheet.id} style={styles.gridCell}>
                       <Pressable
                         style={styles.gridThumb}
                         onPress={() => {
@@ -1077,7 +1339,7 @@ export default function App() {
                       >
                         <Text style={styles.gridRemoveLabel}>×</Text>
                       </Pressable>
-                    </View>
+                    </GridCell>
                     );
                   })}
                 </View>
@@ -1092,9 +1354,8 @@ export default function App() {
 
             </>
           )}
-
-        </View>
-      </ScrollView>
+        </Animated.View>
+      </BodyWrap>
 
       <View style={styles.tabDock}>
         <View style={styles.tabBar}>
@@ -1109,7 +1370,7 @@ export default function App() {
           />
           <Pressable
             style={styles.tabItem}
-            onPress={() => setTab('home')}
+            onPress={() => goTab('home')}
             onLayout={(event) => {
               const { x, width } = event.nativeEvent.layout;
               placeTab('home', x, width);
@@ -1155,54 +1416,45 @@ export default function App() {
         </Pressable>
       </View>
 
-      <Modal
+      <PopupLayer
         visible={optionHelp != null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setOptionHelp(null)}
+        onClose={() => setOptionHelp(null)}
+        placement="center"
+        scrimStyle={styles.helpScrim}
+        cardStyle={styles.helpCard}
       >
-        <View style={styles.helpScrim}>
-          <Pressable style={styles.confirmDismiss} onPress={() => setOptionHelp(null)} />
-          <View style={styles.helpCard}>
-            <Text style={styles.helpTitle}>{optionHelp?.title}</Text>
-            <Text style={styles.helpCopy}>{optionHelp?.copy}</Text>
-            <Pressable style={styles.helpClose} onPress={() => setOptionHelp(null)}>
-              <Text style={styles.confirmOkLabel}>{t.aboutClose}</Text>
-            </Pressable>
-          </View>
-          <Pressable style={styles.confirmDismiss} onPress={() => setOptionHelp(null)} />
-        </View>
-      </Modal>
+        <Text style={styles.helpTitle}>{optionHelp?.title ?? helpHold.current?.title}</Text>
+        <Text style={styles.helpCopy}>{optionHelp?.copy ?? helpHold.current?.copy}</Text>
+        <Pressable style={styles.helpClose} onPress={() => setOptionHelp(null)}>
+          <Text style={styles.confirmOkLabel}>{t.aboutClose}</Text>
+        </Pressable>
+      </PopupLayer>
 
-      <Modal
+      <PopupLayer
         visible={aboutOpen}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setAboutOpen(false)}
+        onClose={() => setAboutOpen(false)}
+        placement="bottom"
+        scrimStyle={styles.aboutScrim}
+        cardStyle={styles.aboutPanel}
       >
-        <View style={styles.aboutScrim}>
-          <Pressable style={styles.aboutDismiss} onPress={() => setAboutOpen(false)} />
-          <View style={styles.aboutPanel}>
-            <View style={styles.aboutHandle} />
-            <Text style={styles.aboutTitle}>{t.aboutTitle}</Text>
-            <ScrollView
-              style={styles.aboutList}
-              showsVerticalScrollIndicator={false}
-              bounces={false}
-            >
-              {t.aboutFeatures(MAX_PAGES).map((item) => (
-                <View key={item} style={styles.aboutRow}>
-                  <View style={styles.aboutDot} />
-                  <Text style={styles.aboutItem}>{item}</Text>
-                </View>
-              ))}
-            </ScrollView>
-            <Pressable style={styles.aboutClose} onPress={() => setAboutOpen(false)}>
-              <Text style={styles.aboutCloseLabel}>{t.aboutClose}</Text>
-            </Pressable>
-          </View>
-        </View>
-      </Modal>
+        <View style={styles.aboutHandle} />
+        <Text style={styles.aboutTitle}>{t.aboutTitle}</Text>
+        <ScrollView
+          style={styles.aboutList}
+          showsVerticalScrollIndicator={false}
+          bounces={false}
+        >
+          {t.aboutFeatures(MAX_PAGES).map((item) => (
+            <View key={item} style={styles.aboutRow}>
+              <View style={styles.aboutDot} />
+              <Text style={styles.aboutItem}>{item}</Text>
+            </View>
+          ))}
+        </ScrollView>
+        <Pressable style={styles.aboutClose} onPress={() => setAboutOpen(false)}>
+          <Text style={styles.aboutCloseLabel}>{t.aboutClose}</Text>
+        </Pressable>
+      </PopupLayer>
 
       <AuthModal
         visible={authOpen}
@@ -1239,6 +1491,48 @@ function historyStatusLabel(t: Copy, status: HistoryJob['status']): string {
   }
 }
 
+function openHistoryJob(
+  item: HistoryJob,
+  setOpenJobId: (id: string) => void,
+  refreshHistoryJob: (id: string) => void,
+) {
+  setOpenJobId(item.id);
+  if (shouldPollJob(item) || (item.status === 'succeeded' && item.previewUris.length === 0)) {
+    refreshHistoryJob(item.id);
+  }
+}
+
+function HistoryJobRow({
+  item,
+  t,
+  locale,
+  onPress,
+}: {
+  item: HistoryJob;
+  t: Copy;
+  locale: Locale;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      style={({ pressed }) => [styles.historyRow, pressed ? styles.historyRowPressed : null]}
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={t.recentJobs}
+    >
+      <View style={styles.historyCopy}>
+        <Text style={styles.historyTitle}>{t.jobPages(item.pageCount)}</Text>
+        <Text style={styles.historyMeta}>{formatJobTime(item.createdAt, locale)}</Text>
+      </View>
+      <View style={styles.historyStatus}>
+        {isOpenStatus(item.status) ? <ActivityIndicator color="#111111" size="small" /> : null}
+        <Text style={styles.historyStatusLabel}>{historyStatusLabel(t, item.status)}</Text>
+        <Text style={styles.meChevron}>›</Text>
+      </View>
+    </Pressable>
+  );
+}
+
 function formatJobTime(iso: string, locale: Locale): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) {
@@ -1250,6 +1544,132 @@ function formatJobTime(iso: string, locale: Locale): string {
     return date.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
   }
   return `${date.getMonth() + 1}/${date.getDate()} ${hour}:${minute}`;
+}
+
+function HistoryList({
+  jobs,
+  locale,
+  t,
+  onBack,
+  onOpen,
+}: {
+  jobs: HistoryJob[];
+  locale: Locale;
+  t: Copy;
+  onBack: () => void;
+  onOpen: (item: HistoryJob) => void;
+}) {
+  const enter = useRef(new Animated.Value(0)).current;
+  const rowAnims = useRef(jobs.map(() => new Animated.Value(0))).current;
+  const closing = useRef(false);
+
+  useEffect(() => {
+    closing.current = false;
+    enter.setValue(0);
+    rowAnims.forEach((anim) => anim.setValue(0));
+    Animated.spring(enter, {
+      toValue: 1,
+      friction: 8,
+      tension: 72,
+      useNativeDriver: true,
+    }).start();
+    Animated.stagger(
+      36,
+      rowAnims.slice(0, 12).map((anim) =>
+        Animated.spring(anim, {
+          toValue: 1,
+          friction: 8,
+          tension: 80,
+          useNativeDriver: true,
+        }),
+      ),
+    ).start(({ finished }) => {
+      if (finished) {
+        rowAnims.forEach((anim) => anim.setValue(1));
+      }
+    });
+  }, [enter, rowAnims]);
+
+  function dismiss() {
+    if (closing.current) {
+      return;
+    }
+    closing.current = true;
+    Animated.timing(enter, { toValue: 0, duration: 160, useNativeDriver: true }).start(({ finished }) => {
+      if (finished) {
+        onBack();
+      } else {
+        closing.current = false;
+      }
+    });
+  }
+
+  return (
+    <Animated.View
+      style={[
+        styles.meTable,
+        styles.meJobsCard,
+        {
+          opacity: enter,
+          transform: [
+            {
+              translateY: enter.interpolate({
+                inputRange: [0, 1],
+                outputRange: [16, 0],
+              }),
+            },
+          ],
+        },
+      ]}
+    >
+      <View style={styles.historyCardRow}>
+        <Pressable
+          onPress={dismiss}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel={t.back}
+          style={({ pressed }) => [styles.historyBackHit, pressed ? styles.historyBackPressed : null]}
+        >
+          <Text style={styles.historyBackMark}>‹</Text>
+        </Pressable>
+        <Text style={styles.meRowLabel}>{t.recentJobs}</Text>
+      </View>
+      <ScrollView
+        style={styles.meJobsScroll}
+        contentContainerStyle={styles.meJobsContent}
+        nestedScrollEnabled
+        showsVerticalScrollIndicator={false}
+      >
+        {jobs.map((item, index) => {
+          const row = rowAnims[index];
+          return (
+            <Animated.View
+              key={item.id}
+              style={
+                row == null
+                  ? null
+                  : {
+                      opacity: row,
+                      transform: [
+                        {
+                          translateY: row.interpolate({
+                            inputRange: [0, 1],
+                            outputRange: [12, 0],
+                          }),
+                        },
+                      ],
+                    }
+              }
+            >
+              <View style={styles.meDivider} />
+              <HistoryJobRow item={item} t={t} locale={locale} onPress={() => onOpen(item)} />
+            </Animated.View>
+          );
+        })}
+        <Text style={styles.historyHint}>{t.historyHint}</Text>
+      </ScrollView>
+    </Animated.View>
+  );
 }
 
 function HistoryDetail({
@@ -1505,6 +1925,7 @@ function ImageViewer({
   const skipThumbSync = useRef(true);
   const pageChangeRef = useRef(onPageChange);
   pageChangeRef.current = onPageChange;
+  const noticeMotion = usePopupProgress(notice != null);
   const pageRef = useRef(startIndex);
   const onViewableItemsChanged = useRef(({ viewableItems }: { viewableItems: { index?: number | null }[] }) => {
     const next = viewableItems[0]?.index;
@@ -1581,13 +2002,15 @@ function ImageViewer({
         removeClippedSubviews={false}
         onScrollToIndexFailed={() => undefined}
       />
-      {pages[current] != null && (saved[current] !== true || notice != null) ? (
+      {pages[current] != null && (saved[current] !== true || notice != null || noticeMotion.mounted) ? (
         <View style={styles.viewerDownloadWrap}>
-          {notice != null ? (
-            <Text style={[styles.viewerDownloadNotice, noticeOk ? styles.viewerDownloadSaved : null]}>
-              {notice}
-            </Text>
-          ) : null}
+          <FlashBanner message={notice} from={10} style={styles.viewerDownloadNoticeWrap}>
+            {(text) => (
+              <Text style={[styles.viewerDownloadNotice, noticeOk ? styles.viewerDownloadSaved : null]}>
+                {text}
+              </Text>
+            )}
+          </FlashBanner>
           {saved[current] === true ? null : (
             <Pressable
               style={styles.viewerDownload}
@@ -1773,8 +2196,17 @@ const styles = StyleSheet.create({
     backgroundColor: '#FF5AAF',
     opacity: 0.12,
   },
+  body: {
+    flex: 1,
+  },
+  meScreen: {
+    paddingBottom: 112,
+  },
   bodyScroll: {
     paddingBottom: 140,
+  },
+  bodyFill: {
+    flexGrow: 1,
   },
   headerBlock: {
     paddingTop: 64,
@@ -1787,6 +2219,15 @@ const styles = StyleSheet.create({
     backgroundColor: '#FFF7EC',
   },
   mainBlock: {
+    paddingHorizontal: 20,
+  },
+  mainFill: {
+    flex: 1,
+  },
+  paneFill: {
+    flex: 1,
+  },
+  bannerWrap: {
     paddingHorizontal: 20,
   },
   brandRow: {
@@ -1944,8 +2385,15 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: 12,
   },
+  tileSlot: {
+    flex: 1,
+  },
+  tilePressed: {
+    opacity: 0.92,
+  },
   tile: {
     flex: 1,
+    width: '100%',
     backgroundColor: '#FFFFFF',
     borderRadius: 24,
     padding: 18,
@@ -2155,14 +2603,21 @@ const styles = StyleSheet.create({
     marginTop: -1,
   },
   errorBanner: {
-    marginTop: 58,
-    marginHorizontal: 20,
-    backgroundColor: '#111111',
+    position: 'absolute',
+    top: 58,
+    left: 20,
+    right: 20,
+    backgroundColor: '#FFFFFF',
     borderRadius: 18,
     paddingLeft: 16,
     paddingRight: 12,
     paddingVertical: 12,
-    zIndex: 2,
+    zIndex: 8,
+    elevation: 8,
+    shadowColor: '#111111',
+    shadowOpacity: 0.1,
+    shadowRadius: 16,
+    shadowOffset: { width: 0, height: 6 },
     flexDirection: 'row',
     alignItems: 'flex-start',
     gap: 8,
@@ -2171,32 +2626,35 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   errorBannerClose: {
-    color: '#FFFFFF',
+    color: '#111111',
     fontSize: 22,
     fontWeight: '700',
     lineHeight: 24,
   },
   errorBannerText: {
-    color: '#FFD600',
+    color: '#111111',
     fontSize: 15,
     fontWeight: '700',
     lineHeight: 21,
   },
   errorBannerJob: {
     marginTop: 6,
-    color: '#FFFFFF',
+    color: '#5A5A5A',
     fontSize: 13,
     fontVariant: ['tabular-nums'],
   },
   savedBanner: {
-    marginTop: 58,
-    marginHorizontal: 20,
+    position: 'absolute',
+    top: 58,
+    left: 20,
+    right: 20,
     backgroundColor: '#FFD600',
     borderRadius: 18,
     paddingLeft: 16,
     paddingRight: 12,
     paddingVertical: 12,
-    zIndex: 2,
+    zIndex: 8,
+    elevation: 8,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
@@ -2239,6 +2697,20 @@ const styles = StyleSheet.create({
   mePage: {
     gap: 14,
   },
+  mePageFill: {
+    flex: 1,
+  },
+  meJobsCard: {
+    flex: 1,
+    minHeight: 0,
+    overflow: 'hidden',
+  },
+  meJobsScroll: {
+    flex: 1,
+  },
+  meJobsContent: {
+    paddingBottom: 12,
+  },
   meProfile: {
     backgroundColor: '#FFFFFF',
     borderRadius: 24,
@@ -2246,6 +2718,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 14,
+    flexShrink: 0,
   },
   meAvatarWrap: {
     width: 56,
@@ -2439,11 +2912,17 @@ const styles = StyleSheet.create({
     height: 1,
     backgroundColor: '#EFEFEF',
   },
-  meCopy: {
-    marginTop: 4,
+  historyHint: {
+    marginTop: 8,
+    paddingTop: 10,
+    paddingBottom: 18,
     fontSize: 14,
     lineHeight: 20,
     color: '#8A8A8A',
+    flexShrink: 0,
+  },
+  meFooter: {
+    flexShrink: 0,
   },
   historyRow: {
     minHeight: 64,
@@ -2532,10 +3011,16 @@ const styles = StyleSheet.create({
   confirmDismiss: {
     flex: 1,
   },
+  popupRoot: {
+    flex: 1,
+  },
+  popupDim: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(17, 17, 17, 0.22)',
+  },
   helpScrim: {
     flex: 1,
     justifyContent: 'center',
-    backgroundColor: 'rgba(17, 17, 17, 0.45)',
     paddingHorizontal: 28,
   },
   helpCard: {
@@ -2544,6 +3029,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 22,
     paddingTop: 24,
     paddingBottom: 20,
+    overflow: 'hidden',
   },
   helpTitle: {
     color: '#111111',
@@ -2574,26 +3060,30 @@ const styles = StyleSheet.create({
   aboutScrim: {
     flex: 1,
     justifyContent: 'flex-end',
-    backgroundColor: 'rgba(17, 17, 17, 0.45)',
   },
   aboutDismiss: {
     flex: 1,
   },
   aboutPanel: {
-    backgroundColor: '#FFF7EC',
+    backgroundColor: '#FFFFFF',
     borderTopLeftRadius: 28,
     borderTopRightRadius: 28,
     paddingHorizontal: 22,
     paddingTop: 10,
     paddingBottom: 28,
     maxHeight: '78%',
+    shadowColor: '#111111',
+    shadowOpacity: 0.1,
+    shadowRadius: 24,
+    shadowOffset: { width: 0, height: -6 },
+    elevation: 16,
   },
   aboutHandle: {
     alignSelf: 'center',
     width: 40,
     height: 4,
     borderRadius: 2,
-    backgroundColor: '#DDDDDD',
+    backgroundColor: '#E8E0D4',
     marginBottom: 16,
   },
   aboutTitle: {
@@ -2803,6 +3293,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingBottom: 8,
     gap: 8,
+  },
+  viewerDownloadNoticeWrap: {
+    alignSelf: 'stretch',
   },
   viewerDownloadNotice: {
     color: '#FFFFFF',

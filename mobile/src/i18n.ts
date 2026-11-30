@@ -70,6 +70,7 @@ export type Copy = {
   notEnoughErases: string;
   logout: string;
   recentJobs: string;
+  moreJobs: string;
   noRecentJobs: string;
   historyHint: string;
   jobQueued: string;
@@ -158,6 +159,7 @@ export const copy: Record<Locale, Copy> = {
     notEnoughErases: '清除次數不足',
     logout: '登出',
     recentJobs: '最近工作',
+    moreJobs: '更多',
     noRecentJobs: '還沒有處理紀錄。',
     historyHint: '結果約保留 24 小時，請及時存進相片或下載 PDF。',
     jobQueued: '排隊中',
@@ -244,6 +246,7 @@ export const copy: Record<Locale, Copy> = {
     notEnoughErases: '清除次数不足',
     logout: '登出',
     recentJobs: '最近工作',
+    moreJobs: '更多',
     noRecentJobs: '还没有处理记录。',
     historyHint: '结果大约保留 24 小时，请及时存进相册或下载 PDF。',
     jobQueued: '排队中',
@@ -330,6 +333,7 @@ export const copy: Record<Locale, Copy> = {
     notEnoughErases: 'Not enough erases',
     logout: 'Log out',
     recentJobs: 'Recent jobs',
+    moreJobs: 'More',
     noRecentJobs: 'No jobs yet.',
     historyHint: 'Results stay about 24 hours. Save to Photos or download a PDF in time.',
     jobQueued: 'In queue',

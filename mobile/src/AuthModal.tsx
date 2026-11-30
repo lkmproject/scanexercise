@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { Animated, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 
 import { loginGoogle } from './api';
@@ -28,14 +28,59 @@ export default function AuthModal({
   const t = copy[locale];
   const [googleBusy, setGoogleBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [mounted, setMounted] = useState(visible);
+  const progress = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  const errorProgress = useRef(new Animated.Value(0)).current;
+  const wasVisible = useRef(visible);
 
   useEffect(() => {
-    if (!visible) {
+    const closing = wasVisible.current && !visible;
+    wasVisible.current = visible;
+    let alive = true;
+    if (visible) {
+      setMounted(true);
+      setAuthError(null);
+      setGoogleBusy(false);
+      progress.stopAnimation();
+      progress.setValue(0);
+      Animated.spring(progress, {
+        toValue: 1,
+        friction: 8,
+        tension: 64,
+        useNativeDriver: true,
+      }).start();
+      return () => {
+        alive = false;
+        progress.stopAnimation();
+      };
+    }
+    if (!closing) {
       return;
     }
-    setAuthError(null);
-    setGoogleBusy(false);
-  }, [visible]);
+    Animated.timing(progress, { toValue: 0, duration: 200, useNativeDriver: true }).start(({ finished }) => {
+      if (finished && alive) {
+        setMounted(false);
+      }
+    });
+    return () => {
+      alive = false;
+      progress.stopAnimation();
+    };
+  }, [progress, visible]);
+
+  useEffect(() => {
+    if (authError == null) {
+      Animated.timing(errorProgress, { toValue: 0, duration: 160, useNativeDriver: true }).start();
+      return;
+    }
+    errorProgress.setValue(0);
+    Animated.spring(errorProgress, {
+      toValue: 1,
+      friction: 8,
+      tension: 80,
+      useNativeDriver: true,
+    }).start();
+  }, [authError, errorProgress]);
 
   async function onGoogle() {
     if (googleBusy) {
@@ -68,8 +113,23 @@ export default function AuthModal({
   }
 
   return (
-    <Modal visible={visible} animationType="slide" presentationStyle="fullScreen" onRequestClose={onClose}>
-      <View style={styles.screen}>
+    <Modal visible={mounted} transparent animationType="none" onRequestClose={onClose}>
+      <Animated.View
+        style={[
+          styles.screen,
+          {
+            opacity: progress,
+            transform: [
+              {
+                translateY: progress.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [48, 0],
+                }),
+              },
+            ],
+          },
+        ]}
+      >
         <StatusBar style="dark" />
         <View style={styles.blobYellow} />
         <View style={styles.blobPink} />
@@ -120,10 +180,26 @@ export default function AuthModal({
               <Text style={styles.googleMark}>G</Text>
               <Text style={styles.googleLabel}>{t.googleLogin}</Text>
             </Pressable>
-            {authError != null ? <Text style={styles.authError}>{authError}</Text> : null}
+            {authError != null ? (
+              <Animated.View
+                style={{
+                  opacity: errorProgress,
+                  transform: [
+                    {
+                      translateY: errorProgress.interpolate({
+                        inputRange: [0, 1],
+                        outputRange: [8, 0],
+                      }),
+                    },
+                  ],
+                }}
+              >
+                <Text style={styles.authError}>{authError}</Text>
+              </Animated.View>
+            ) : null}
           </View>
         </ScrollView>
-      </View>
+      </Animated.View>
     </Modal>
   );
 }
